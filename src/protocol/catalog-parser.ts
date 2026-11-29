@@ -289,24 +289,13 @@ export function selectQuotaForModel(
       if (matchedBucket) break
     }
   }
-  if (!matchedBucket) {
-    const fiveHourBuckets = report.quotaGroups.flatMap((group) =>
-      group.buckets.filter((b) => isFiveHourBucket(b.window, b.displayName, b.bucketId)),
-    )
-    if (fiveHourBuckets.length === 1) {
-      matchedBucket = fiveHourBuckets[0]
-    }
-  }
-
+  // Strict family match only: never borrow a bucket that belongs to another
+  // model family, and never substitute the single unlabelled pool.
   if (matchedBucket) {
-    const remaining =
-      modelDetail?.remainingFraction !== undefined
-        ? Math.min(matchedBucket.remainingFraction, modelDetail.remainingFraction)
-        : matchedBucket.remainingFraction
     const resetTime = matchedBucket.resetTime ?? modelDetail?.resetTime
     return {
       window: '5h',
-      remainingFraction: remaining,
+      remainingFraction: matchedBucket.remainingFraction,
       ...(resetTime !== undefined ? { resetTime } : {}),
       label: matchedBucket.displayName,
     }

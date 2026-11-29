@@ -43,6 +43,7 @@
     const RPC_CHANNEL = '/api';
     const ACCOUNT_NS = 'antigravity-gateway-account';
     const LOG_NS = 'antigravity-gateway-logs';
+    const MODELS_RPC_TIMEOUT_MS = 25_000;
 
     /** @type {Record<string, string>} */
     const en = {
@@ -72,6 +73,11 @@
       accountsTitle: 'Signed-in accounts',
       autoSwitchOn: 'Auto-switch on quota exhaustion: enabled (keeps selected model)',
       autoSwitchOff: 'Auto-switch on quota exhaustion: disabled',
+      autoSwitchLabel: 'Auto-switch on quota exhaustion',
+      autoSwitchHint: 'Switch to an available backup account automatically while keeping the selected model.',
+      autoSwitchWarning: 'Warning: automatic account rotation may lead to Google account suspension or ban. Disabled by default; enable with caution.',
+      autoSwitchEnabledMsg: 'Auto-switch enabled.',
+      autoSwitchDisabledMsg: 'Auto-switch disabled.',
       backendRestartHint: 'Multi-account API unavailable on the running host process — restart DSH after rebuilding.',
       multiAccountCount: 'accounts',
       activeAccountLabel: 'Active account',
@@ -92,6 +98,8 @@
       modelsIntro: 'Upstream availability, plan gates, and quota for the active account. Only available models are offered in the DSH picker.',
       modelsEmpty: 'No models available. Sign in first, then check again.',
       modelsUnavailable: 'Model catalog unreachable.',
+      loadingModels: 'Fetching live model catalog and quota…',
+      requestTimedOut: 'Probe timed out. Click Check availability to retry.',
       checkAvailability: 'Check availability',
       checking: 'Checking…',
       sourceLive: 'Live verified',
@@ -155,6 +163,11 @@
       accountsTitle: '已登录账号列表',
       autoSwitchOn: '额度耗尽自动切换账号：已开启（保留当前所选模型）',
       autoSwitchOff: '额度耗尽自动切换账号：已关闭',
+      autoSwitchLabel: '额度耗尽自动切换账号',
+      autoSwitchHint: '当当前账号额度耗尽时，自动切至可用备用账号并保留当前所选模型。',
+      autoSwitchWarning: '风险提示：自动轮切账号可能会导致 Google 账号被封号或限制，默认关闭，请谨慎开启。',
+      autoSwitchEnabledMsg: '已开启额度耗尽自动切换账号。',
+      autoSwitchDisabledMsg: '已关闭额度耗尽自动切换账号。',
       backendRestartHint: '当前运行中的宿主后端尚未加载多账号接口，请编译并重启 DSH 后再添加多账号。',
       multiAccountCount: '个账号',
       activeAccountLabel: '当前账号',
@@ -175,6 +188,8 @@
       modelsIntro: '展示上游返回的模型可用性、计划限制与剩余配额。只有可用的模型会出现在 DSH 模型选择器中。',
       modelsEmpty: '暂无可用模型。请先登录，再重新检测。',
       modelsUnavailable: '模型目录不可用。',
+      loadingModels: '正在获取模型目录与配额信息…',
+      requestTimedOut: '检测超时，请点击「重新检测」重试。',
       checkAvailability: '重新检测',
       checking: '检测中…',
       sourceLive: '实时检测',
@@ -344,6 +359,36 @@
       .agw-account-ops button { font-size: 12px; padding: 4px 10px; border-radius: 7px; border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.15)); background: var(--dsw-alias-bg-layer-1, transparent); color: var(--dsw-alias-label-primary, #18181b); cursor: pointer; }
       .agw-account-ops button:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary, #247bbf); }
       .agw-footer-notes { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; border-top: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,0.06)); }
+      .agw-setting-row {
+        display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+        padding: 10px 14px;
+        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,0.08));
+        border-radius: 10px;
+        background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,0.02));
+      }
+      .agw-setting-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 220px; }
+      .agw-setting-title { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary, #18181b); }
+      .agw-setting-desc { font-size: 12px; color: var(--dsw-alias-label-secondary, #71717a); line-height: 1.4; }
+      .agw-setting-warn { font-size: 12px; color: var(--dsw-alias-state-warn-primary, #d97706); line-height: 1.4; margin-top: 2px; }
+      .agw-switch {
+        position: relative; display: inline-flex; align-items: center; flex-shrink: 0;
+        width: 38px; height: 22px; padding: 2px;
+        border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.18));
+        border-radius: 999px;
+        background: var(--dsw-alias-bg-layer-1, rgba(0,0,0,0.12));
+        cursor: pointer; transition: background 0.16s ease, border-color 0.16s ease;
+      }
+      .agw-switch.is-on {
+        background: var(--dsw-alias-brand-primary, #247bbf);
+        border-color: var(--dsw-alias-brand-primary, #247bbf);
+      }
+      .agw-switch:disabled { opacity: 0.5; cursor: default; }
+      .agw-switch-thumb {
+        width: 16px; height: 16px; border-radius: 999px;
+        background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.22);
+        transform: translateX(0); transition: transform 0.16s ease;
+      }
+      .agw-switch.is-on .agw-switch-thumb { transform: translateX(16px); }
       .agw-composer-wrap { position: relative; display: inline-flex; align-items: center; height: 28px; }
       .agw-composer-chip {
         display: inline-flex; align-items: center;
@@ -554,32 +599,13 @@
           if (matched) break;
         }
       }
-      if (!matched) {
-        const all5h = [];
-        for (const g of groups) {
-          for (const b of (g && g.buckets) || []) {
-            if (is5h(b)) all5h.push(b);
-          }
-        }
-        if (all5h.length === 1) matched = all5h[0];
-      }
+      if (!matched) matched = null;
       if (matched && typeof matched.remainingFraction === 'number') {
-        const frac = modelDetail && typeof modelDetail.remainingFraction === 'number'
-          ? Math.min(matched.remainingFraction, modelDetail.remainingFraction)
-          : matched.remainingFraction;
         return {
           window: '5h',
-          remainingFraction: frac,
+          remainingFraction: matched.remainingFraction,
           resetTime: matched.resetTime || (modelDetail && modelDetail.resetTime) || undefined,
           label: matched.displayName,
-        };
-      }
-      if (modelDetail && typeof modelDetail.remainingFraction === 'number') {
-        return {
-          window: 'model',
-          remainingFraction: modelDetail.remainingFraction,
-          resetTime: modelDetail.resetTime,
-          label: modelDetail.name,
         };
       }
       return null;
@@ -589,22 +615,45 @@
     const sharedQuotaState = {
       /** @type {any} */
       report: null,
+      /** @type {any} */
+      status: null,
       /** @type {string[]} */
       providers: ['antigravity-gateway'],
       lastFetchedAt: 0,
       /** @type {Promise<any> | null} */
       inflight: null,
+      /** Epoch the in-flight request belongs to (see advanceQuotaEpoch). */
+      inflightEpoch: -1,
+      /** Bumped whenever the account context changes or a force refresh starts. */
+      epoch: 0,
       /** @type {Set<() => void>} */
       listeners: new Set(),
     };
 
+    /** @param {() => void} [fn] reserved for future per-listener dispatch */
+    function notifySharedQuota(fn) {
+      for (const listener of Array.from(sharedQuotaState.listeners)) {
+        try { listener(); } catch (e) { /* ignore */ }
+      }
+      void fn;
+    }
+
+    /**
+     * Invalidate every in-flight result. Later responses from an older epoch are
+     * dropped instead of overwriting the current account's data.
+     */
+    function advanceQuotaEpoch() {
+      sharedQuotaState.epoch += 1;
+      sharedQuotaState.inflight = null;
+      sharedQuotaState.inflightEpoch = -1;
+    }
+
     /** Clear cached quota report (e.g. after logging out all accounts). */
     function clearSharedQuota() {
+      advanceQuotaEpoch();
       sharedQuotaState.report = null;
       sharedQuotaState.lastFetchedAt = 0;
-      for (const fn of Array.from(sharedQuotaState.listeners)) {
-        try { fn(); } catch (e) { /* ignore */ }
-      }
+      notifySharedQuota();
     }
 
     /** @param {any} value */
@@ -616,9 +665,14 @@
         sharedQuotaState.report = value;
         sharedQuotaState.lastFetchedAt = Date.now();
       }
-      for (const fn of Array.from(sharedQuotaState.listeners)) {
-        try { fn(); } catch (e) { /* ignore */ }
-      }
+      notifySharedQuota();
+    }
+
+    /** Active account id known to the settings panel, when available. */
+    function knownActiveAccountId() {
+      const status = sharedQuotaState.status;
+      if (!status || status.loggedIn === false) return undefined;
+      return status.activeAccountId ?? undefined;
     }
 
     /**
@@ -627,9 +681,31 @@
      * @returns {Promise<RpcResult>}
      */
     async function fetchModelsReport(rpc, force) {
-      if (!force && sharedQuotaState.inflight) return sharedQuotaState.inflight;
-      const run = rpcCall(rpc, ACCOUNT_NS, 'models', force ? { force: true } : {}).then((res) => {
+      // A forced refresh supersedes anything already in flight.
+      if (force) advanceQuotaEpoch();
+      const epoch = sharedQuotaState.epoch;
+      if (!force && sharedQuotaState.inflight && sharedQuotaState.inflightEpoch === epoch) {
+        return sharedQuotaState.inflight;
+      }
+      /** @type {any} */
+      let timer = null;
+      const rpcPromise = rpcCall(rpc, ACCOUNT_NS, 'models', force ? { force: true } : {});
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          resolve({ ok: false, error: { code: 'TIMEOUT', message: 'timeout' } });
+        }, MODELS_RPC_TIMEOUT_MS);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      });
+      const run = Promise.race([rpcPromise, timeoutPromise]).then((res) => {
+        // Only the newest epoch may change what the UI shows.
+        if (epoch !== sharedQuotaState.epoch) return res;
         if (res.ok && res.value) {
+          const expected = knownActiveAccountId();
+          const reported = res.value.activeAccount && res.value.activeAccount.id;
+          if (expected !== undefined && reported !== undefined && String(expected) !== String(reported)) {
+            // A response for a different account than the one now active.
+            return res;
+          }
           publishSharedQuota(res.value);
         } else if (!res.ok) {
           const code = res.error && res.error.code;
@@ -640,9 +716,14 @@
         }
         return res;
       }).finally(() => {
-        if (sharedQuotaState.inflight === run) sharedQuotaState.inflight = null;
+        if (timer) clearTimeout(timer);
+        if (sharedQuotaState.inflight === run) {
+          sharedQuotaState.inflight = null;
+          sharedQuotaState.inflightEpoch = -1;
+        }
       });
       sharedQuotaState.inflight = run;
+      sharedQuotaState.inflightEpoch = epoch;
       return run;
     }
 
@@ -667,7 +748,7 @@
     function AccountPanel(props) {
       const t = (props && props.t) || AccountPanel.t || fallbackT;
       const rpc = (props && props.rpc) || AccountPanel.rpc || null;
-      const [status, setStatus] = useState(/** @type {any} */ (null));
+      const [status, setStatus] = useState(/** @type {any} */ (() => sharedQuotaState.status));
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
       const [notice, setNotice] = useState('');
@@ -682,10 +763,32 @@
         if (!result.ok) {
           const code = result.error && result.error.code;
           setError(code === 'loopback-required' ? t('loopbackRequired') : (result.error && result.error.message) || t('statusUnavailable'));
-          setStatus(null);
+          if (code === 'loopback-required' || !sharedQuotaState.status) {
+            sharedQuotaState.status = null;
+            setStatus(null);
+          }
         } else {
-          setStatus(result.value || {});
-          if (result.value && !result.value.loggedIn) clearSharedQuota();
+          const nextStatus = result.value || {};
+          const previousId = sharedQuotaState.status ? sharedQuotaState.status.activeAccountId : undefined;
+          const nextId = nextStatus.loggedIn ? (nextStatus.activeAccountId || 'default') : undefined;
+          sharedQuotaState.status = nextStatus;
+          setStatus(nextStatus);
+          if (nextStatus && !nextStatus.loggedIn) {
+            clearSharedQuota();
+          } else {
+            // The active account may have changed before we ever had a status
+            // snapshot, so compare the already-published report with `nextId` too.
+            const reportAccount = sharedQuotaState.report && sharedQuotaState.report.activeAccount
+              ? sharedQuotaState.report.activeAccount.id
+              : undefined;
+            const statusChanged = previousId !== undefined && String(nextId) !== String(previousId);
+            const reportMismatch = reportAccount !== undefined && String(reportAccount) !== String(nextId);
+            if (statusChanged || reportMismatch) {
+              // Never show another account's numbers.
+              clearSharedQuota();
+              void fetchModelsReport(rpc, false);
+            }
+          }
           if (!silent) setError('');
         }
         if (!silent) setBusy('');
@@ -713,9 +816,11 @@
           if (okKey) setNotice(t(okKey));
           if (endpoint === 'login') setNotice(t('loginStarted'));
           if (endpoint === 'logout') {
-            if (!(result.value && result.value.activeAccountId)) clearSharedQuota();
+            // The credential context changed: drop whatever the old account showed.
+            clearSharedQuota();
           }
           if (endpoint === 'switch' || endpoint === 'logout' || endpoint === 'import') {
+            clearSharedQuota();
             void fetchModelsReport(rpc, false);
           }
         }
@@ -730,6 +835,7 @@
 
       const blocked = !!(status === null && error);
       const accounts = status && Array.isArray(status.accounts) ? status.accounts : [];
+      const autoSwitchOn = !!(status && status.autoSwitchAccount === true);
       const activeTitle = status && (status.email || status.projectId || status.activeAccountId) || '';
       const activeInitial = activeTitle ? String(activeTitle).trim().charAt(0) : 'G';
       const tierText = status && status.tier && (status.tier.current || status.tier.paid)
@@ -782,10 +888,27 @@
             h('div', { className: 'agw-meta-tile' },
               h('span', { className: 'agw-meta-label' }, t('backend')),
               h('span', { className: 'agw-meta-value' }, status.backend)))) : null,
+        status ? h('div', { className: 'agw-setting-row' },
+          h('div', { className: 'agw-setting-text' },
+            h('span', { className: 'agw-setting-title' }, t('autoSwitchLabel')),
+            h('span', { className: 'agw-setting-desc' }, t('autoSwitchHint')),
+            h('span', { className: 'agw-setting-warn' }, t('autoSwitchWarning'))),
+          h('button', {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': autoSwitchOn,
+            'aria-label': t('autoSwitchLabel'),
+            className: `agw-switch${autoSwitchOn ? ' is-on' : ''}`,
+            disabled: busy !== '' || blocked,
+            onClick: () => {
+              const next = !autoSwitchOn;
+              void act('auto-switch', next ? 'autoSwitchEnabledMsg' : 'autoSwitchDisabledMsg', { enabled: next });
+            },
+          }, h('span', { className: 'agw-switch-thumb', 'aria-hidden': 'true' }))) : null,
         accounts.length > 0 ? h('div', { className: 'agw-wrap' },
           h('div', { className: 'agw-section-head' },
             h('h3', { className: 'agw-section-title' }, `${t('accountsTitle')} (${accounts.length})`),
-            h('span', { className: 'agw-note' }, t(status && status.autoSwitchAccount !== false ? 'autoSwitchOn' : 'autoSwitchOff'))),
+            h('span', { className: 'agw-note' }, t(autoSwitchOn ? 'autoSwitchOn' : 'autoSwitchOff'))),
           h('ul', { className: 'agw-account-list' },
             accounts.map((/** @type {any} */ acct) => {
               const label = acct.email || acct.projectId || acct.id;
@@ -815,11 +938,19 @@
     function ModelsPanel(props) {
       const t = (props && props.t) || ModelsPanel.t || fallbackT;
       const rpc = (props && props.rpc) || ModelsPanel.rpc || null;
-      const [report, setReport] = useState(/** @type {any} */ (null));
+      const [report, setReport] = useState(/** @type {any} */ (() => sharedQuotaState.report));
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
       const alive = useRef(true);
       useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+      useEffect(() => {
+        const sync = () => {
+          if (alive.current) setReport(sharedQuotaState.report);
+        };
+        sharedQuotaState.listeners.add(sync);
+        return () => { sharedQuotaState.listeners.delete(sync); };
+      }, []);
 
       const load = useCallback(/** @param {boolean} [force] */ async (force) => {
         setBusy(true); setError('');
@@ -827,15 +958,30 @@
         if (!alive.current) return;
         if (!result.ok) {
           const code = result.error && result.error.code;
-          setError(code === 'loopback-required' ? t('loopbackRequired') : (result.error && result.error.message) || t('modelsUnavailable'));
-          setReport(null);
-        } else {
-          setReport(result.value || {});
+          const msg = code === 'loopback-required'
+            ? t('loopbackRequired')
+            : code === 'TIMEOUT'
+              ? t('requestTimedOut')
+              : (result.error && result.error.message) || t('modelsUnavailable');
+          setError(msg);
+          // Drop the stale view through the shared owner, never a local-only write.
+          if (code === 'loopback-required' || code === 'AUTH' || code === 'MISSING_CREDENTIAL' || !sharedQuotaState.report) {
+            clearSharedQuota();
+          }
+        } else if (result.ok && result.value && sharedQuotaState.report === result.value) {
+          // Mirror only the value the shared owner actually accepted; a stale
+          // response never reaches local state.
+          setReport(result.value);
         }
+        // Success is published by fetchModelsReport; the listener above mirrors it.
         setBusy(false);
       }, [rpc, t]);
 
-      useEffect(() => { void load(false); }, [load]);
+      useEffect(() => {
+        if (!sharedQuotaState.report || Date.now() - sharedQuotaState.lastFetchedAt > 15_000) {
+          void load(false);
+        }
+      }, [load]);
 
       const available = report ? (Array.isArray(report.available) ? report.available : Array.isArray(report.models) ? report.models : []) : [];
       const unavailable = report && Array.isArray(report.unavailable) ? report.unavailable : [];
@@ -862,6 +1008,8 @@
             h('button', { type: 'button', disabled: busy, onClick: () => void load(true) }, busy ? t('checking') : t('checkAvailability')))),
         error ? h('p', { className: 'agw-error', role: 'alert' }, error) : null,
         report && report.error ? h('p', { className: 'agw-note' }, report.error) : null,
+        !report && busy ? h('div', { className: 'agw-card' },
+          h('p', { className: 'agw-note', role: 'status' }, t('loadingModels'))) : null,
         quotaGroups.length > 0 ? h('div', { className: 'agw-wrap' },
           h('h3', { className: 'agw-section-title' }, t('quotaTitle')),
           h('div', { className: 'agw-quota-grid' },
@@ -1085,8 +1233,7 @@
       const report = sharedQuotaState.report;
       const compact = selectCompactQuota(report, selection.model);
       const pct = compact ? Math.round(clampFraction(compact.remainingFraction) * 100) : null;
-      const chipPrefix = compact && compact.window === 'model' ? 'quota' : '5h';
-      const chipText = pct !== null ? `${chipPrefix} | ${pct}%` : '5h | --';
+      const chipText = pct !== null ? `5h | ${pct}%` : '5h | --';
       const tone = compact ? quotaTone(compact.remainingFraction) : 'is-out';
       const toneClass = tone === 'is-err' ? ' is-err' : tone === 'is-warn' ? ' is-warn' : '';
 

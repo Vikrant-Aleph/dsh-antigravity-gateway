@@ -3,7 +3,17 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { accountCacheKey, parseLiveCatalog, parseLiveModelIds, parseQuotaSummary, definitionAvailable, selectQuotaForModel, ModelCatalog } from '../lib/core/catalog.js'
+import {
+  accountCacheKey,
+  parseLiveCatalog,
+  parseLiveModelIds,
+  parseQuotaSummary,
+  definitionAvailable,
+  selectQuotaForModel,
+  ModelCatalog,
+  DEFAULT_PROBE_TIMEOUT_MS,
+  DEFAULT_PROBE_TOTAL_BUDGET_MS,
+} from '../lib/core/catalog.js'
 import { MODEL_DEFINITIONS, getDefinition } from '../lib/protocol/models.js'
 
 test('parseLiveModelIds accepts both envelope shapes and modelName aliases', () => {
@@ -320,14 +330,15 @@ test('list() refresh after TTL expiry resets cachedFullReport so getAvailability
   assert.equal(r2.quotaGroups[0].buckets[0].remainingFraction, 0.4)
 })
 
-test('selectQuotaForModel matches family 5h bucket and respects lower per-model fraction', () => {
+test('selectQuotaForModel uses pure family 5h bucket without clamping by lower weekly/model fraction', () => {
   const report = {
     quotaGroups: [
       { displayName: 'Claude', buckets: [{ bucketId: 'claude-5h', displayName: 'Five Hour', window: '5h', remainingFraction: 0.87, resetTime: '2026-11-26T08:00:00Z' }] },
       { displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', displayName: 'Five Hour', window: '5h', remainingFraction: 0.42 }] },
     ],
     available: [
-      { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [], contextWindow: 1000, maxOutputTokens: 100, status: 'available', remainingFraction: 0.87 },
+      // Even when upstream per-model remainingFraction is lower (e.g. weekly limit 0.30), 5h bucket stays 0.87.
+      { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [], contextWindow: 1000, maxOutputTokens: 100, status: 'available', remainingFraction: 0.30 },
       { id: 'claude-opus-4-6-thinking', name: 'Claude Opus 4.6', efforts: [], contextWindow: 1000, maxOutputTokens: 100, status: 'quota-exhausted', remainingFraction: 0 },
       { id: 'gpt-oss-120b-medium', name: 'GPT-OSS', efforts: [], contextWindow: 1000, maxOutputTokens: 100, status: 'available', remainingFraction: 0.65, resetTime: '2026-11-26T09:00:00Z' },
     ],
@@ -338,11 +349,43 @@ test('selectQuotaForModel matches family 5h bucket and respects lower per-model 
   assert.equal(sonnetQuota.resetTime, '2026-11-26T08:00:00Z')
 
   const opusQuota = selectQuotaForModel(report, 'claude-opus-4-6-thinking')
-  assert.equal(opusQuota.remainingFraction, 0)
+  assert.equal(opusQuota.window, '5h')
+  assert.equal(opusQuota.remainingFraction, 0.87)
 
   const gptQuota = selectQuotaForModel(report, 'gpt-oss-120b-medium')
   assert.equal(gptQuota.window, 'model')
   assert.equal(gptQuota.remainingFraction, 0.65)
+})
+
+test('selectQuotaForModel never borrows another family or a lone unlabelled 5h pool', () => {
+  const foreignOnly = {
+    quotaGroups: [
+      // A single 5h pool that explicitly belongs to Gemini.
+      { displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', displayName: 'Five Hour', window: '5h', remainingFraction: 0.42 }] },
+    ],
+    available: [{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [], contextWindow: 1000, maxOutputTokens: 100, status: 'available', remainingFraction: 0.9 }],
+  }
+  const borrowed = selectQuotaForModel(foreignOnly, 'claude-sonnet-5-5')
+  assert.equal(borrowed.window, 'model', 'the Gemini pool is not used for a Claude model')
+  assert.equal(borrowed.remainingFraction, 0.9)
+
+  const unlabelledOnly = {
+    quotaGroups: [{ displayName: '', buckets: [{ bucketId: 'pool-1', displayName: 'Five Hour', window: '5h', remainingFraction: 0.5 }] }],
+    available: [{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [], contextWindow: 1000, maxOutputTokens: 100, status: 'available' }],
+  }
+  assert.equal(selectQuotaForModel(unlabelledOnly, 'claude-sonnet-5-5'), undefined, 'a lonely unlabelled pool is not assumed to be shared')
+
+  // A matching family pool still wins, including a genuine 0% value.
+  const matching = {
+    quotaGroups: [
+      { displayName: 'Claude', buckets: [{ bucketId: 'c5', displayName: '5h', window: '5h', remainingFraction: 0 }] },
+      { displayName: 'Gemini', buckets: [{ bucketId: 'g5', displayName: '5h', window: '5h', remainingFraction: 0.8 }] },
+    ],
+    available: [{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [], contextWindow: 1000, maxOutputTokens: 100, status: 'quota-exhausted', remainingFraction: 0.4 }],
+  }
+  const zero = selectQuotaForModel(matching, 'claude-sonnet-5-5')
+  assert.equal(zero.window, '5h')
+  assert.equal(zero.remainingFraction, 0)
 })
 
 test('catalog isolates multi-account disk caches and selects highest-quota eligible failover account', async () => {
@@ -397,4 +440,59 @@ test('catalog isolates multi-account disk caches and selects highest-quota eligi
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('catalog bounds the credential wait by the same probe budget', async () => {
+  const auth = {
+    async status() { return { loggedIn: true, activeAccountId: 'a1', email: 'a1@example.com' } },
+    async getCredential(signal) {
+      // A cold credential that never becomes ready within the budget.
+      return new Promise((_, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('credential wait aborted')), { once: true })
+      })
+    },
+  }
+  const transport = { async request() { throw new Error('must not probe without a credential') } }
+  const startedAt = Date.now()
+  const catalog = new ModelCatalog(auth, transport, {
+    ttlMs: 60_000,
+    probeTimeoutMs: 40,
+    endpoints: ['https://primary.invalid'],
+  })
+  const report = await catalog.getAvailabilityReport({ force: true })
+  const elapsed = Date.now() - startedAt
+  assert.equal(report.source, 'fallback-snapshot')
+  assert.ok(elapsed < 1000, `credential wait must be bounded, took ${elapsed}ms`)
+})
+
+test('catalog bounds stalled upstream probes with probeTimeoutMs and falls back cleanly', async () => {
+  const auth = {
+    async status() { return { loggedIn: true, activeAccountId: 'a1', email: 'a1@example.com' } },
+    async getCredential() { return { id: 'a1', email: 'a1@example.com', refreshToken: '1//x', accessToken: 'ya29.x', expiresAt: Date.now() + 3_600_000 } },
+    async getAccountTier(signal) {
+      return new Promise((_, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    },
+  }
+  const transport = {
+    async request({ signal }) {
+      return new Promise((_, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    },
+  }
+  const startedAt = Date.now()
+  const catalog = new ModelCatalog(auth, transport, {
+    ttlMs: 60_000,
+    probeTimeoutMs: 40,
+    endpoints: ['https://primary.invalid', 'https://fallback.invalid'],
+  })
+  const report = await catalog.getAvailabilityReport({ force: true })
+  const elapsed = Date.now() - startedAt
+  assert.equal(report.source, 'fallback-snapshot')
+  assert.match(report.error, /timed out/i)
+  assert.ok(elapsed < 1000, `expected bounded probe timeout, took ${elapsed}ms`)
+  assert.ok(DEFAULT_PROBE_TOTAL_BUDGET_MS >= DEFAULT_PROBE_TIMEOUT_MS * 2)
+  assert.ok(DEFAULT_PROBE_TOTAL_BUDGET_MS <= 15_000)
 })

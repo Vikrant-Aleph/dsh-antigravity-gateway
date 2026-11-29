@@ -10,6 +10,7 @@ import {
   LOG_RPC_NAMESPACE,
   RPC_CHANNEL,
 } from '../lib/shared/rpc-contracts.js'
+import { DEFAULT_PROBE_TOTAL_BUDGET_MS } from '../lib/core/catalog.js'
 
 const CLIENT_PATH = path.resolve('client.js')
 const PKG_PATH = path.resolve('package.json')
@@ -58,7 +59,7 @@ function findElements(node, predicate, out = []) {
   return out
 }
 
-function loadClientModule({ fakeDocument, withStatefulHooks = false } = {}) {
+function loadClientModule({ fakeDocument, withStatefulHooks = false, setTimeoutImpl, clearTimeoutImpl } = {}) {
   const code = fs.readFileSync(CLIENT_PATH, 'utf8')
   let loaded
   const headChildren = []
@@ -183,8 +184,8 @@ function loadClientModule({ fakeDocument, withStatefulHooks = false } = {}) {
     console: { error: () => {}, warn: () => {}, log: () => {} },
     setInterval: () => 1,
     clearInterval: () => {},
-    setTimeout,
-    clearTimeout,
+    setTimeout: setTimeoutImpl ?? setTimeout,
+    clearTimeout: clearTimeoutImpl ?? clearTimeout,
     URL,
   }
   vm.runInNewContext(code, sandbox, { filename: 'client.js' })
@@ -279,6 +280,8 @@ test('client.js renders quota progress bars in Models tab, multi-account control
 
   const futureIso = new Date(Date.now() + 2 * 3_600_000 + 15 * 60_000).toISOString()
   let loggedInState = true
+  let autoSwitchState = false
+  let failNextAutoSwitch = false
   const rpcCalls = []
   const fakeRpc = {
     async call(channel, method, payload) {
@@ -311,12 +314,21 @@ test('client.js renders quota progress bars in Models tab, multi-account control
               },
             ],
             available: [
-              { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'], contextWindow: 1_000_000, maxOutputTokens: 128_000, status: 'available', remainingFraction: 0.87, resetTime: futureIso },
+              // Lower model remainingFraction (0.42, e.g. weekly) must NOT drag down the 5h chip (`0.87`).
+              { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'], contextWindow: 1_000_000, maxOutputTokens: 128_000, status: 'available', remainingFraction: 0.42, resetTime: futureIso },
               { id: 'custom-model', name: 'Custom Model', efforts: [], contextWindow: 128_000, maxOutputTokens: 32_768, status: 'available', remainingFraction: 0.65 },
             ],
             unavailable: [],
           },
         }
+      }
+      if (method === `${ACCOUNT_RPC_NAMESPACE}/auto-switch`) {
+        if (failNextAutoSwitch) {
+          failNextAutoSwitch = false
+          return { ok: false, error: { code: 'bad-request', message: 'auto-switch rejected' } }
+        }
+        autoSwitchState = Boolean(payload?.enabled)
+        return { ok: true, value: { autoSwitchAccount: autoSwitchState } }
       }
       if (method === `${ACCOUNT_RPC_NAMESPACE}/logout`) {
         loggedInState = false
@@ -324,7 +336,7 @@ test('client.js renders quota progress bars in Models tab, multi-account control
       }
       if (method === `${ACCOUNT_RPC_NAMESPACE}/status`) {
         if (!loggedInState) {
-          return { ok: true, value: { loggedIn: false, backend: 'credentials-service', loginPending: false, accounts: [] } }
+          return { ok: true, value: { loggedIn: false, backend: 'credentials-service', loginPending: false, autoSwitchAccount: autoSwitchState, accounts: [] } }
         }
         return {
           ok: true,
@@ -336,7 +348,7 @@ test('client.js renders quota progress bars in Models tab, multi-account control
             expiresAt: Date.now() + 3_600_000,
             tier: { current: { id: 'free-tier', name: 'Antigravity' } },
             loginPending: false,
-            autoSwitchAccount: true,
+            autoSwitchAccount: autoSwitchState,
             activeAccountId: 'a1',
             accounts: [
               { id: 'a1', email: 'a1@example.com', projectId: 'proj-1', active: true },
@@ -414,11 +426,11 @@ test('client.js renders quota progress bars in Models tab, multi-account control
   const treeEscaped = renderComponent(composerEntry.comp, composerProps)
   assert.equal(findElements(treeEscaped, (n) => String(n.props?.className || '').includes('agw-quota-popover')).length, 0)
 
-  // Non-5h model fallback (`custom-model` with 2 distinct 5h pools) shows `quota | 65%` instead of `5h |`.
+  // Model without matching 5h pool (`custom-model`) keeps `5h | --` (never falls back to weekly/model quota).
   currentSelection = { provider: 'antigravity-gateway', model: 'custom-model' }
   for (const fn of storeListeners) fn()
   const treeModelQuota = renderComponent(composerEntry.comp, composerProps)
-  assert.match(flattenText(treeModelQuota), /quota \| 65%/)
+  assert.match(flattenText(treeModelQuota), /5h \| --/)
 
   // Non-owned provider model renders nothing (null).
   currentSelection = { provider: 'deepseek-account', model: 'deepseek-chat' }
@@ -443,8 +455,35 @@ test('client.js renders quota progress bars in Models tab, multi-account control
   assert.match(accText, /a1@example\.com/)
   assert.match(accText, /a2@example\.com/)
   assert.match(accText, /switchAccount/)
+  assert.match(accText, /autoSwitchWarning/)
   assert.equal(findElements(accTreeLoaded, (n) => n.props?.className === 'agw-account-hero').length, 1)
   assert.ok(findElements(accTreeLoaded, (n) => n.props?.className === 'agw-meta-tile').length >= 2)
+  const autoSwitchBtn = findElements(accTreeLoaded, (n) => n.props?.role === 'switch')[0]
+  assert.ok(autoSwitchBtn, 'AccountPanel must render role="switch" toggle for autoSwitchAccount')
+  assert.equal(autoSwitchBtn.props['aria-checked'], false)
+  autoSwitchBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+  const accTreeToggled = renderComponent(accountTabPanel.type, accountTabPanel.props, 'AccountPanel')
+  const autoSwitchAfter = findElements(accTreeToggled, (n) => n.props?.role === 'switch')[0]
+  assert.equal(autoSwitchAfter.props['aria-checked'], true)
+  assert.ok(rpcCalls.some(([, m, p]) => m === `${ACCOUNT_RPC_NAMESPACE}/auto-switch` && p?.enabled === true))
+
+  // Failed auto-switch RPC surfaces error and preserves server state (`true`) after status reload.
+  failNextAutoSwitch = true
+  autoSwitchAfter.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+  const accTreeFailedSwitch = renderComponent(accountTabPanel.type, accountTabPanel.props, 'AccountPanel')
+  assert.match(flattenText(accTreeFailedSwitch), /auto-switch rejected/)
+  const autoSwitchStillOn = findElements(accTreeFailedSwitch, (n) => n.props?.role === 'switch')[0]
+  assert.equal(autoSwitchStillOn.props['aria-checked'], true)
+
+  // Toggle back from true -> false sends `{ enabled: false }` and sets `aria-checked=false`.
+  autoSwitchStillOn.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+  const accTreeDisabled = renderComponent(accountTabPanel.type, accountTabPanel.props, 'AccountPanel')
+  const autoSwitchDisabled = findElements(accTreeDisabled, (n) => n.props?.role === 'switch')[0]
+  assert.equal(autoSwitchDisabled.props['aria-checked'], false)
+  assert.ok(rpcCalls.some(([, m, p]) => m === `${ACCOUNT_RPC_NAMESPACE}/auto-switch` && p?.enabled === false))
 
   // 3. Switch GatewayPanel to Models tab and verify quota cards show bold 5h/weekly labels and clean model rows without redundant ID/quota/description.
   const modelsTabBtn = findElements(settingsAcc, (n) => n.props?.id === 'agw-tab-models')[0]
@@ -465,6 +504,8 @@ test('client.js renders quota progress bars in Models tab, multi-account control
   assert.equal(findElements(modelsTreeLoaded, (n) => n.props?.className === 'agw-model-id').length, 0)
   assert.equal(findElements(modelsTreeLoaded, (n) => String(n.props?.className || '').includes('agw-model-pct')).length, 0)
   assert.doesNotMatch(modelsText, /claude-sonnet-5-5/)
+  const modelsCallsAfterWarm = rpcCalls.filter(([, m]) => m === `${ACCOUNT_RPC_NAMESPACE}/models`).length
+  assert.equal(modelsCallsAfterWarm, 1, 'ModelsPanel must reuse warm quota report within 15s freshness window')
 
   // 4. Composer quota chip CSS stays borderless and aligns font/size/height with ModelSelect .trigger.
   const code = fs.readFileSync(CLIENT_PATH, 'utf8')
@@ -477,7 +518,39 @@ test('client.js renders quota progress bars in Models tab, multi-account control
   assert.match(chipCss, /font-weight:\s*600/)
   assert.match(chipCss, /height:\s*28px/)
 
-  // 5. Logout clears stale sharedQuotaState so ComposerQuotaBadge shows `5h | --` and no stale email.
+  // 5. Cold ModelsPanel shows loadingModels placeholder card while RPC is pending instead of a blank screen.
+  const coldMod = loadClientModule({ withStatefulHooks: true })
+  let resolveColdRpc
+  const pendingRpc = {
+    call(_ch, method) {
+      if (String(method).endsWith('/models')) {
+        return new Promise((resolve) => { resolveColdRpc = resolve })
+      }
+      return Promise.resolve({ ok: true, value: { loggedIn: false, accounts: [] } })
+    },
+  }
+  const coldSlots = new Map()
+  coldMod.plugin.apply({
+    locale: { register: () => () => {}, bind: () => (k) => k },
+    get: (n) => (n === 'connection' ? { rpc: pendingRpc } : undefined),
+    effect: () => {},
+    slots: {
+      inject(_name, fn) { return fn() },
+      register(def, comp) { coldSlots.set(def.name, { def, comp }); return () => {} },
+    },
+  })
+  const coldSettings = coldMod.renderComponent(coldSlots.get('settings.section').comp, coldSlots.get('settings.section').def.inject(), 'ColdGatewayPanel')
+  const coldModelsBtn = findElements(coldSettings, (n) => n.props?.id === 'agw-tab-models')[0]
+  coldModelsBtn.props.onClick()
+  const coldSettingsModels = coldMod.renderComponent(coldSlots.get('settings.section').comp, coldSlots.get('settings.section').def.inject(), 'ColdGatewayPanel')
+  const coldModelsPanel = findComponentNode(coldSettingsModels, 'ModelsPanel')
+  const coldTreeFirst = coldMod.renderComponent(coldModelsPanel.type, coldModelsPanel.props, 'ColdModelsPanel')
+  const coldTreePending = coldMod.renderComponent(coldModelsPanel.type, coldModelsPanel.props, 'ColdModelsPanel')
+  assert.match(flattenText(coldTreePending), /loadingModels/)
+  assert.ok(coldTreeFirst)
+  resolveColdRpc?.({ ok: true, value: { source: 'live', quotaGroups: [], available: [], unavailable: [] } })
+
+  // 6. Logout clears stale sharedQuotaState so ComposerQuotaBadge shows `5h | --` and no stale email.
   const logoutBtn = findElements(accTreeLoaded, (n) => n.type === 'button' && flattenText(n) === 'logout')[0]
   logoutBtn.props.onClick()
   await new Promise((r) => setTimeout(r, 20))
@@ -488,6 +561,315 @@ test('client.js renders quota progress bars in Models tab, multi-account control
   const loggedOutPopover = findElements(treeLoggedOutHover, (n) => String(n.props?.className || '').includes('agw-quota-popover'))[0]
   assert.doesNotMatch(flattenText(loggedOutPopover), /a1@example\.com/)
   assert.match(flattenText(loggedOutPopover), /quotaNoData/)
+})
+
+test('client.js aligns MODELS_RPC_TIMEOUT_MS above backend probe budget, renders requestTimedOut, and preserves cache on transient errors', async () => {
+  const code = fs.readFileSync(CLIENT_PATH, 'utf8')
+  const timeoutMatch = /const MODELS_RPC_TIMEOUT_MS\s*=\s*([0-9_]+)/.exec(code)
+  assert.ok(timeoutMatch, 'client.js must define MODELS_RPC_TIMEOUT_MS')
+  const clientTimeoutMs = Number(timeoutMatch[1].replaceAll('_', ''))
+  assert.ok(
+    clientTimeoutMs > DEFAULT_PROBE_TOTAL_BUDGET_MS,
+    `client timeout (${clientTimeoutMs}ms) must exceed backend probe budget (${DEFAULT_PROBE_TOTAL_BUDGET_MS}ms)`,
+  )
+
+  // 1. Trigger deterministic timeout on pending RPC -> renders requestTimedOut and unlocks button.
+  const scheduled = []
+  const mod = loadClientModule({
+    withStatefulHooks: true,
+    setTimeoutImpl(fn, ms) {
+      const handle = { fn, ms, cleared: false }
+      scheduled.push(handle)
+      return handle
+    },
+    clearTimeoutImpl(handle) {
+      if (handle && typeof handle === 'object') handle.cleared = true
+    },
+  })
+  const slots = new Map()
+  let failModelsTransient = false
+  let failStatusTransient = false
+  let modelsResolve
+  mod.plugin.apply({
+    locale: { register: () => () => {}, bind: () => (k) => k },
+    get: (n) => (n === 'connection' ? {
+      rpc: {
+        call(_ch, method) {
+          if (String(method).endsWith('/models')) {
+            if (failModelsTransient) return Promise.resolve({ ok: false, error: { code: 'TRANSPORT', message: 'temporary offline' } })
+            return new Promise((resolve) => { modelsResolve = resolve })
+          }
+          if (failStatusTransient) return Promise.resolve({ ok: false, error: { code: 'TRANSPORT', message: 'status offline' } })
+          return Promise.resolve({
+            ok: true,
+            value: { loggedIn: true, email: 'cached@example.com', backend: 'file', accounts: [{ id: 'a1', email: 'cached@example.com', active: true }] },
+          })
+        },
+      },
+    } : undefined),
+    effect: () => {},
+    slots: {
+      inject(_name, fn) { return fn() },
+      register(def, comp) { slots.set(def.name, { def, comp }); return () => {} },
+    },
+  })
+
+  const gwProps = slots.get('settings.section').def.inject()
+  const gwTree = mod.renderComponent(slots.get('settings.section').comp, gwProps, 'TimeoutGw')
+  const accNode = findComponentNode(gwTree, 'AccountPanel')
+  mod.renderComponent(accNode.type, accNode.props, 'TimeoutAcc')
+  await new Promise((r) => setTimeout(r, 10))
+  const accLoaded = mod.renderComponent(accNode.type, accNode.props, 'TimeoutAcc')
+  assert.match(flattenText(accLoaded), /cached@example\.com/)
+
+  // Transient status failure keeps cached account visible alongside error banner.
+  failStatusTransient = true
+  const accRefreshBtn = findElements(accLoaded, (n) => n.type === 'button' && flattenText(n) === 'refresh')[0]
+  accRefreshBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  const accAfterErr = mod.renderComponent(accNode.type, accNode.props, 'TimeoutAcc')
+  const accAfterErrText = flattenText(accAfterErr)
+  assert.match(accAfterErrText, /status offline/)
+  assert.match(accAfterErrText, /cached@example\.com/)
+
+  // Switch to Models tab, fire the MODELS_RPC_TIMEOUT_MS callback -> shows requestTimedOut and unlocks Check button.
+  const modelsTabBtn = findElements(gwTree, (n) => n.props?.id === 'agw-tab-models')[0]
+  modelsTabBtn.props.onClick()
+  const gwModels = mod.renderComponent(slots.get('settings.section').comp, gwProps, 'TimeoutGw')
+  const modelsNode = findComponentNode(gwModels, 'ModelsPanel')
+  mod.renderComponent(modelsNode.type, modelsNode.props, 'TimeoutModels')
+  const timeoutTimers = scheduled.filter((t) => t.ms === clientTimeoutMs && !t.cleared)
+  assert.ok(timeoutTimers.length >= 1)
+  timeoutTimers.forEach((t) => t.fn())
+  await new Promise((r) => setTimeout(r, 10))
+  const modelsTimedOut = mod.renderComponent(modelsNode.type, modelsNode.props, 'TimeoutModels')
+  assert.match(flattenText(modelsTimedOut), /requestTimedOut/)
+  const retryBtn = findElements(modelsTimedOut, (n) => n.type === 'button')[0]
+  assert.equal(retryBtn.props.disabled, false)
+
+  // Clean up any leftover pending promise, load valid models, then confirm transient failure retains cached report.
+  modelsResolve?.({ ok: false, error: { code: 'TRANSPORT', message: 'aborted' } })
+
+  // 2. Fresh module: load valid models, then trigger transient failure -> keeps cached report alongside error banner.
+  const retainMod = loadClientModule({ withStatefulHooks: true })
+  const retainSlots = new Map()
+  let failModelsOnRetry = false
+  retainMod.plugin.apply({
+    locale: { register: () => () => {}, bind: () => (k) => k },
+    get: (n) => (n === 'connection' ? {
+      rpc: {
+        call(_ch, method) {
+          if (String(method).endsWith('/models')) {
+            if (failModelsOnRetry) return Promise.resolve({ ok: false, error: { code: 'TRANSPORT', message: 'models blip' } })
+            return Promise.resolve({
+              ok: true,
+              value: {
+                source: 'live',
+                quotaGroups: [{ displayName: 'Claude', buckets: [{ bucketId: 'c5', displayName: '5h', window: '5h', remainingFraction: 0.77 }] }],
+                available: [{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [] }],
+                unavailable: [],
+              },
+            })
+          }
+          return Promise.resolve({ ok: true, value: { loggedIn: true } })
+        },
+      },
+    } : undefined),
+    effect: () => {},
+    slots: { inject: (_n, fn) => fn(), register: (def, comp) => { retainSlots.set(def.name, { def, comp }); return () => {} } },
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  const gw2Props = retainSlots.get('settings.section').def.inject()
+  const gw2 = retainMod.renderComponent(retainSlots.get('settings.section').comp, gw2Props, 'RetainGw')
+  findElements(gw2, (n) => n.props?.id === 'agw-tab-models')[0].props.onClick()
+  const gw2Models = retainMod.renderComponent(retainSlots.get('settings.section').comp, gw2Props, 'RetainGw')
+  const retainNode = findComponentNode(gw2Models, 'ModelsPanel')
+  const retainLoaded = retainMod.renderComponent(retainNode.type, retainNode.props, 'RetainModels')
+  assert.match(flattenText(retainLoaded), /77%/)
+  failModelsOnRetry = true
+  findElements(retainLoaded, (n) => n.type === 'button')[0].props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  const retainAfterBlip = retainMod.renderComponent(retainNode.type, retainNode.props, 'RetainModels')
+  const retainText = flattenText(retainAfterBlip)
+  assert.match(retainText, /models blip/)
+  assert.match(retainText, /77%/)
+})
+
+test('composer quota only shows the current account and the matching 5h pool', async () => {
+  const deferred = () => {
+    let resolve
+    const promise = new Promise((r) => { resolve = r })
+    return { promise, resolve }
+  }
+  const report = (overrides) => ({
+    source: 'live',
+    providers: ['antigravity-gateway'],
+    accountCount: 1,
+    activeAccount: { id: 'a1', email: 'a1@example.com' },
+    quotaGroups: [],
+    available: [],
+    unavailable: [],
+    ...overrides,
+  })
+  const claude = (fraction) => ({ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [], remainingFraction: fraction })
+  const fiveHour = (fraction, bucketId = 'c5') => ({ bucketId, displayName: '5h', window: '5h', remainingFraction: fraction })
+
+  /** One client module; the first queued reply answers the warm fetch. */
+  const makeClient = (firstReply, activeId = 'a1') => {
+    const mod = loadClientModule()
+    const slots = new Map()
+    const storeListeners = new Set()
+    const queue = [firstReply]
+    let selection = { provider: 'antigravity-gateway', model: 'claude-sonnet-5-5' }
+    const rpc = {
+      async call(_channel, method) {
+        if (String(method).endsWith('/models')) {
+          const next = queue.shift()
+          return next === undefined ? { ok: false, error: { code: 'TRANSPORT', message: 'no reply' } } : next
+        }
+        return { ok: true, value: { loggedIn: true, activeAccountId: activeId, accounts: [{ id: activeId, active: true }] } }
+      },
+    }
+    const ctx = {
+      locale: { register: () => () => {}, bind: () => (k) => k },
+      get: (name) => (name === 'connection' ? { rpc } : undefined),
+      effect: () => {},
+      slots: {
+        inject(_name, fn) { return fn() },
+        register(def, comp) { slots.set(def.name, { def, comp }); return () => {} },
+      },
+      inject(_names, cb) {
+        return cb({
+          slots: ctx.slots,
+          modelDirectories: {
+            directoryFor() {
+              return {
+                store: {
+                  getSnapshot: () => ({ current: selection }),
+                  subscribe: (fn) => { storeListeners.add(fn); return () => storeListeners.delete(fn) },
+                },
+              }
+            },
+          },
+        })
+      },
+    }
+    mod.plugin.apply(ctx)
+    const composerProps = slots.get('conversation.input.right').def.inject('synthetic-session')
+    const composer = slots.get('conversation.input.right').comp
+    const tree = () => mod.renderComponent(composer, composerProps)
+    return {
+      tree,
+      text: () => flattenText(tree()),
+      queue,
+      slots,
+      mod,
+      clickChip() { findElements(tree(), (n) => n.type === 'button')[0].props.onClick() },
+    }
+  }
+
+  // 1. A lone Gemini 5h pool is never borrowed for a Claude model.
+  const foreign = makeClient({ ok: true, value: report({
+    quotaGroups: [{ displayName: 'Gemini', buckets: [fiveHour(0.42, 'g5')] }],
+    available: [claude(0.9)],
+  }) })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(foreign.text(), /5h \| --/)
+
+  // 2. A matching family pool is shown, including a genuine 0%.
+  const matching = makeClient({ ok: true, value: report({
+    quotaGroups: [
+      { displayName: 'Claude', buckets: [fiveHour(0)] },
+      { displayName: 'Gemini', buckets: [fiveHour(0.8, 'g5')] },
+    ],
+    available: [claude(0.4)],
+  }) })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(matching.text(), /5h \| 0%/)
+
+  // 3. A slower, older forced response cannot overwrite a newer one.
+  const ordered = makeClient({ ok: true, value: report({
+    quotaGroups: [{ displayName: 'Claude', buckets: [fiveHour(0.87)] }],
+    available: [claude(0.6)],
+  }) })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(ordered.text(), /5h \| 87%/)
+  const slow = deferred()
+  const fast = deferred()
+  ordered.queue.push(slow.promise, fast.promise)
+  ordered.clickChip()
+  ordered.clickChip()
+  fast.resolve({ ok: true, value: report({
+    quotaGroups: [{ displayName: 'Claude', buckets: [fiveHour(0.5)] }],
+    available: [claude(0.6)],
+  }) })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(ordered.text(), /5h \| 50%/)
+  slow.resolve({ ok: true, value: report({
+    quotaGroups: [{ displayName: 'Claude', buckets: [fiveHour(0.2)] }],
+    available: [claude(0.6)],
+  }) })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(ordered.text(), /5h \| 50%/, 'an older response must not win')
+
+  // 4. A sign-out clears the view; an older success must not resurrect it.
+  const signingOut = makeClient({ ok: true, value: report({
+    quotaGroups: [{ displayName: 'Claude', buckets: [fiveHour(0.87)] }],
+    available: [claude(0.6)],
+  }) })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(signingOut.text(), /5h \| 87%/)
+  const stale = deferred()
+  const auth = deferred()
+  signingOut.queue.push(stale.promise, auth.promise)
+  signingOut.clickChip()
+  signingOut.clickChip()
+  auth.resolve({ ok: false, error: { code: 'AUTH', message: 'Antigravity login is required' } })
+  await new Promise((r) => setTimeout(r, 10))
+  stale.resolve({ ok: true, value: report({
+    quotaGroups: [{ displayName: 'Claude', buckets: [fiveHour(0.31)] }],
+    available: [claude(0.6)],
+  }) })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(signingOut.text(), /5h \| --/, 'a pre-sign-out response must not come back')
+
+  // 5. A response whose activeAccount differs from the known active account is not shown.
+  const mismatched = makeClient({ ok: true, value: report({
+    quotaGroups: [{ displayName: 'Claude', buckets: [fiveHour(0.87)] }],
+    available: [claude(0.6)],
+  }) })
+  await new Promise((r) => setTimeout(r, 10))
+  // Render the settings panel so the client learns that a1 is the active account.
+  const settings = mismatched.slots.get('settings.section')
+  const gateway = mismatched.mod.renderComponent(settings.comp, settings.def.inject(), 'SyntheticGateway')
+  const accountNode = findComponentNode(gateway, 'AccountPanel')
+  mismatched.mod.renderComponent(accountNode.type, accountNode.props, 'SyntheticAccount')
+  await new Promise((r) => setTimeout(r, 10))
+  mismatched.queue.push({ ok: true, value: report({
+    activeAccount: { id: 'a2', email: 'a2@example.com' },
+    quotaGroups: [{ displayName: 'Claude', buckets: [fiveHour(0.11)] }],
+    available: [claude(0.6)],
+  }) })
+  mismatched.clickChip()
+  await new Promise((r) => setTimeout(r, 10))
+  // The mismatched reply is ignored; the current account's last known data stays.
+  assert.match(mismatched.text(), /5h \| 87%/, 'another account response must not be displayed')
+
+  // 6. A report published before the first status snapshot is dropped once that
+  //    snapshot reveals a different active account (R-011).
+  const lateStatus = makeClient({ ok: true, value: report({
+    activeAccount: { id: 'a1', email: 'a1@example.com' },
+    quotaGroups: [{ displayName: 'Claude', buckets: [fiveHour(0.87)] }],
+    available: [claude(0.6)],
+  }) }, 'b1')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(lateStatus.text(), /5h \| 87%/, 'the warm report is shown before any status is known')
+  const lateSettings = lateStatus.slots.get('settings.section')
+  const lateGateway = lateStatus.mod.renderComponent(lateSettings.comp, lateSettings.def.inject(), 'LateGateway')
+  const lateAccount = findComponentNode(lateGateway, 'AccountPanel')
+  lateStatus.mod.renderComponent(lateAccount.type, lateAccount.props, 'LateAccount')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.match(lateStatus.text(), /5h \| --/, 'a report for another account is cleared when the status arrives')
 })
 
 test('client.js RPC channels, namespaces, and endpoints match src/shared/rpc-contracts.ts 100%', () => {
