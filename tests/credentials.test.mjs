@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { CredentialStore, credentialRecordKey } from '../lib/core/credentials.js'
+import { credentialFile } from '../lib/core/credential-file.js'
 import { writeFileAtomicSync } from '../lib/shared/fs-atomic.js'
 import { noopLogger } from '../lib/core/logger.js'
 
@@ -66,12 +67,12 @@ test('service present: write mirrors to BOTH backends', async () => {
 test('service mounts late: file mirror is adopted and migrated', async () => {
   const { dir, file } = tempFile()
   try {
-    // Boot 1: service absent → grant lands in the file only.
+    // Boot 1: service absent â†?grant lands in the file only.
     const early = new CredentialStore({ getService: () => undefined, file, logger: noopLogger })
     await early.write(GRANT)
     assert.equal(fs.existsSync(file), true)
 
-    // Boot 2: service present but empty → read must NOT report "signed out".
+    // Boot 2: service present but empty â†?read must NOT report "signed out".
     const service = fakeService()
     const late = new CredentialStore({ getService: () => service, file, logger: noopLogger })
     const read = await late.read()
@@ -132,6 +133,36 @@ test('service read failure falls back to the file mirror', async () => {
     const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
     assert.deepEqual(await store.read(), GRANT)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('file mirror boundary allows a synthetic read failure, write, and removal without file I/O', async (t) => {
+  const { dir, file } = tempFile()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  let payload
+  let unavailable = true
+  t.mock.method(credentialFile, 'read', (target) => {
+    assert.equal(target, file)
+    if (unavailable) throw new Error('fixture mirror unavailable')
+    return payload
+  })
+  t.mock.method(credentialFile, 'write', (target, value) => {
+    assert.equal(target, file)
+    payload = value
+  })
+  t.mock.method(credentialFile, 'remove', (target) => {
+    assert.equal(target, file)
+    payload = undefined
+  })
+
+  const store = new CredentialStore({ file })
+  assert.equal(await store.readVault(), undefined)
+  unavailable = false
+  await store.write(GRANT)
+  assert.deepEqual(payload, GRANT)
+  assert.deepEqual(await store.read(), GRANT)
+  await store.delete()
+  assert.equal(await store.read(), undefined)
+  assert.equal(fs.existsSync(file), false)
 })
 
 test('concurrent atomic writes leave valid JSON and zero orphaned temp files', async () => {
@@ -204,6 +235,224 @@ test('multi-account vault upgrades from v1, deduplicates identities, switches wi
     assert.equal(rem2.nextActiveId, undefined)
     assert.equal(await store.read(), undefined)
     assert.equal(fs.existsSync(file), false)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('reopens a persisted v2 vault and mirrors it without changing account identities', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    const first = { id: 'fixture-a', refreshToken: 'fixture-refresh-a', email: 'a@example.test', addedAt: 1000 }
+    const second = { id: 'fixture-b', refreshToken: 'fixture-refresh-b', email: 'b@example.test', addedAt: 2000 }
+    const saved = { version: 2, activeAccountId: second.id, accounts: [first, second] }
+    fs.writeFileSync(file, JSON.stringify(saved))
+
+    const fallback = new CredentialStore({ file })
+    assert.deepEqual(await fallback.readVault(), saved)
+    const mounted = new CredentialStore({ file, getService: () => service })
+    assert.deepEqual(await mounted.readVault(), saved)
+    assert.deepEqual(service.records.get(credentialRecordKey()), { kind: 'grant', payload: saved })
+
+    await mounted.setActiveAccount(first.id)
+    const switched = { ...saved, activeAccountId: first.id }
+    // Inspect the service before any readVault() can repopulate it from disk.
+    assert.deepEqual(service.records.get(credentialRecordKey()), { kind: 'grant', payload: switched })
+    assert.deepEqual(await new CredentialStore({ file }).readVault(), switched)
+    assert.deepEqual(await new CredentialStore({ file, service }).readVault(), switched)
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), switched)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a sign-out that starts during a migration still prevents restoration', async () => {
+  const { dir, file } = tempFile()
+  try {
+    fs.writeFileSync(file, JSON.stringify(GRANT))
+    const records = new Map()
+    let releaseDelete
+    const deleteGate = new Promise((resolve) => { releaseDelete = resolve })
+    let deleteEntered
+    const deleteStarted = new Promise((resolve) => { deleteEntered = resolve })
+    const service = {
+      async readRecord(key) { return records.get(key) },
+      async modifyRecord(key, mutate) {
+        const next = await mutate(records.get(key))
+        if (next !== undefined) records.set(key, next)
+        return records.get(key)
+      },
+      async deleteRecord(key) {
+        deleteEntered()
+        await deleteGate
+        records.delete(key)
+      },
+    }
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    // Delete owns the write lock first; the read is queued behind it.
+    const deleting = store.delete()
+    await deleteStarted
+    const reading = store.readVault()
+    releaseDelete()
+    await deleting
+    assert.equal(await reading, undefined, 'the queued read must not migrate the deleted grant back')
+    assert.equal(records.size, 0, 'the host slot stays empty')
+    assert.equal(fs.existsSync(file), false, 'the mirror stays deleted')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a parseable record created concurrently wins over the mirror', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    const concurrent = { id: 'acct:concurrent', refreshToken: '1//concurrent', email: 'concurrent@example.test' }
+    fs.writeFileSync(file, JSON.stringify(GRANT))
+    let firstRead = true
+    service.readRecord = async (key) => {
+      if (firstRead) {
+        firstRead = false
+        return undefined
+      }
+      return service.records.get(key)
+    }
+    service.records.set(credentialRecordKey(), { kind: 'grant', payload: concurrent })
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    const vault = await store.readVault()
+    assert.equal(vault.accounts[0].email, 'concurrent@example.test', 'the service record is authoritative')
+    assert.equal(service.records.get(credentialRecordKey()).payload.email, 'concurrent@example.test')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('an unparseable record seen only inside the migration returns no vault', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    fs.writeFileSync(file, JSON.stringify(GRANT))
+    let firstRead = true
+    service.readRecord = async (key) => {
+      if (firstRead) {
+        firstRead = false
+        return undefined
+      }
+      return service.records.get(key)
+    }
+    service.records.set(credentialRecordKey(), { kind: 'grant', payload: { future: 'format' } })
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    assert.equal(await store.readVault(), undefined, 'the unrecognized winner is not replaced by the mirror')
+    assert.equal(service.records.get(credentialRecordKey()).payload.future, 'format', 'the record is not overwritten')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('switchAccountIfCurrent re-checks the caller guard inside the write lock', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const store = new CredentialStore({ file, logger: noopLogger })
+    await store.addAccount({ refreshToken: '1//a', email: 'a@example.test' })
+    const second = await store.addAccount({ refreshToken: '1//b', email: 'b@example.test' }, { activate: false })
+    const first = (await store.listAccounts()).accounts.find((account) => account.email === 'a@example.test')
+    let allowed = false
+    assert.equal(await store.switchAccountIfCurrent(first.id, second.id, () => allowed), false)
+    assert.equal((await store.read()).email, 'a@example.test', 'the guard blocks the write')
+    allowed = true
+    assert.equal(await store.switchAccountIfCurrent(first.id, second.id, () => allowed), true)
+    assert.equal((await store.read()).email, 'b@example.test')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+
+test('an unparseable host record counts as present during sign-out', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    await store.write(GRANT)
+    // Another writer replaced the payload with a shape this version cannot read.
+    service.records.set(credentialRecordKey(), { kind: 'grant', payload: { future: 'format' } })
+    service.deleteRecord = async () => { throw new Error('store refuses deletes') }
+    await assert.rejects(store.delete(), (error) => error.code === 'TRANSPORT')
+    assert.equal(fs.existsSync(file), true, 'the mirror is restored so the state stays consistent')
+    assert.equal(service.records.has(credentialRecordKey()), true, 'the unknown record is left alone')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('sign-out is not reported as done while the host still holds the grant', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    await store.write(GRANT)
+    service.deleteRecord = async () => { throw new Error('store locked') }
+    await assert.rejects(store.delete(), (error) => error.code === 'TRANSPORT')
+    assert.deepEqual(await store.read(), GRANT, 'the grant is still in effect')
+    assert.equal(fs.existsSync(file), true, 'both backends still agree')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('sign-out succeeds when the store throws after the record is already gone', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    await store.write(GRANT)
+    service.deleteRecord = async (key) => {
+      service.records.delete(key)
+      throw new Error('connection reset after delete')
+    }
+    await store.delete()
+    assert.equal(await store.read(), undefined)
+    assert.equal(fs.existsSync(file), false)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a rejected host write is reported and the old record stays authoritative', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    await store.write(GRANT)
+    service.modifyRecord = async () => { throw new Error('store is read-only') }
+    await assert.rejects(store.write({ ...GRANT, accessToken: 'ya29.newer' }), (error) => error.code === 'TRANSPORT')
+    assert.equal((await store.read()).accessToken, GRANT.accessToken)
+    assert.equal(service.records.size, 1, 'the existing record is never deleted on a failed write')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('mirror migration never overwrites an existing host record, even an unparseable one', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    const opaque = { kind: 'grant', payload: { unexpected: 'shape from another writer' } }
+    fs.writeFileSync(file, JSON.stringify(GRANT))
+    service.readRecord = async () => ({ kind: 'grant', payload: undefined })
+    service.modifyRecord = async (key, mutate) => {
+      const next = await mutate(opaque)
+      if (next !== undefined) service.records.set(key, next)
+      return service.records.get(key)
+    }
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    // An unrecognized record wins over the mirror: refuse to serve a substitute grant.
+    assert.equal(await store.readVault(), undefined)
+    assert.equal(service.records.size, 0, 'the opaque record was left untouched')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('mirror migration never overwrites a record created concurrently', async () => {
+  const { dir, file } = tempFile()
+  try {
+    const service = fakeService()
+    const concurrent = { id: 'acct:concurrent', refreshToken: '1//concurrent', email: 'concurrent@example.test' }
+    fs.writeFileSync(file, JSON.stringify(GRANT))
+    // The slot looks empty at read time; another writer fills it before the migrate callback.
+    let firstRead = true
+    service.readRecord = async (key) => {
+      if (firstRead) {
+        firstRead = false
+        return undefined
+      }
+      return service.records.get(key)
+    }
+    service.records.set(credentialRecordKey(), { kind: 'grant', payload: concurrent })
+    const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+    const vault = await store.readVault()
+    assert.equal(vault.accounts[0].email, 'concurrent@example.test')
+    assert.equal(service.records.get(credentialRecordKey()).payload.email, 'concurrent@example.test')
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 

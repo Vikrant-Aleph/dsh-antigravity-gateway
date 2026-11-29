@@ -2,11 +2,15 @@
  * Account service: one implementation, two callers (settings UI + /agw
  * commands). RPC routes live under `/api/antigravity-gateway-account/*`.
  */
+import fs from 'node:fs'
 import type { AuthManager, AuthStatus } from '../core/auth.js'
 import { accountCacheKey, type ModelCatalog } from '../core/catalog.js'
 import type { GatewayLogger } from '../core/logger.js'
 import { noopLogger } from '../core/logger.js'
 import type { CatalogAvailabilityReport } from '../protocol/catalog-parser.js'
+import { writeFileAtomicSync } from '../shared/fs-atomic.js'
+import { GatewayError } from '../shared/errors.js'
+import { isRecord } from '../shared/guards.js'
 import {
   ACCOUNT_ENDPOINTS,
   ACCOUNT_RPC_NAMESPACE,
@@ -53,7 +57,9 @@ export class AccountService {
   private readonly oauthPort: number
   private readonly loginTimeoutMs: number
   private readonly providers: readonly string[]
-  private readonly autoSwitchAccount: boolean
+  private readonly preferencesFile?: string
+  private readonly logger: GatewayLogger
+  private autoSwitchEnabled: boolean
 
   constructor(options: {
     auth: AuthManager
@@ -62,6 +68,7 @@ export class AccountService {
     loginTimeoutMs: number
     providers?: readonly string[]
     autoSwitchAccount?: boolean
+    preferencesFile?: string
     logger?: GatewayLogger
   }) {
     this.auth = options.auth
@@ -69,7 +76,49 @@ export class AccountService {
     this.oauthPort = options.oauthPort
     this.loginTimeoutMs = options.loginTimeoutMs
     this.providers = options.providers?.length ? [...options.providers] : ['antigravity-gateway']
-    this.autoSwitchAccount = options.autoSwitchAccount ?? true
+    this.preferencesFile = options.preferencesFile
+    this.logger = options.logger ?? noopLogger
+    this.autoSwitchEnabled = this.readStoredAutoSwitch() ?? options.autoSwitchAccount ?? false
+  }
+
+  getAutoSwitchAccount(): boolean {
+    return this.autoSwitchEnabled
+  }
+
+  private readStoredAutoSwitch(): boolean | undefined {
+    if (!this.preferencesFile) return undefined
+    try {
+      if (!fs.existsSync(this.preferencesFile)) return undefined
+      const parsed: unknown = JSON.parse(fs.readFileSync(this.preferencesFile, 'utf8'))
+      if (isRecord(parsed) && typeof parsed.autoSwitchAccount === 'boolean') {
+        return parsed.autoSwitchAccount
+      }
+      return undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private writeStoredAutoSwitch(enabled: boolean): boolean {
+    if (!this.preferencesFile) return true
+    try {
+      let existing: Record<string, unknown> = {}
+      if (fs.existsSync(this.preferencesFile)) {
+        try {
+          const parsed: unknown = JSON.parse(fs.readFileSync(this.preferencesFile, 'utf8'))
+          if (isRecord(parsed)) existing = parsed
+        } catch {
+          existing = {}
+        }
+      }
+      writeFileAtomicSync(this.preferencesFile, JSON.stringify({ ...existing, autoSwitchAccount: enabled }, null, 2))
+      return true
+    } catch (error) {
+      this.logger.warn('account', 'failed to persist auto-switch preference', {
+        error: String(error).slice(0, 200),
+      })
+      return false
+    }
   }
 
   async status(): Promise<AccountStatusResponse> {
@@ -77,7 +126,7 @@ export class AccountService {
     return {
       ...base,
       providers: [...this.providers],
-      autoSwitchAccount: this.autoSwitchAccount,
+      autoSwitchAccount: this.autoSwitchEnabled,
     }
   }
 
@@ -118,9 +167,10 @@ export class AccountService {
     await this.auth.logout(options.accountId, options.all === true)
     this.catalog.invalidate(options.all ? undefined : removedKey)
     this.catalog.onActiveAccountChanged?.()
+    // Report the observable result: a store that still holds a grant is not signed out.
     const after = await this.auth.status()
     return {
-      loggedOut: true,
+      loggedOut: after.loggedIn === false,
       ...(after.activeAccountId ? { activeAccountId: after.activeAccountId } : {}),
     }
   }
@@ -144,6 +194,35 @@ export class AccountService {
     return { active }
   }
 
+  setAutoSwitch(enabled: unknown): { autoSwitchAccount: boolean } {
+    if (typeof enabled !== 'boolean') {
+      throw new RpcBadRequestError('enabled must be a boolean')
+    }
+    if (!enabled) {
+      // Disable first: the next request is safe even when the preference write fails.
+      this.autoSwitchEnabled = false
+      if (!this.writeStoredAutoSwitch(false)) {
+        throw new GatewayError(
+          'Auto-switch is disabled for this session but the preference could not be saved',
+          'TRANSPORT',
+        )
+      }
+      this.logger.info('account', 'auto-switch preference updated', { autoSwitchAccount: false })
+      return { autoSwitchAccount: false }
+    }
+    if (!this.writeStoredAutoSwitch(true)) {
+      throw new GatewayError(
+        this.autoSwitchEnabled
+          ? 'The auto-switch preference could not be saved; the previous setting stays in effect'
+          : 'The auto-switch preference could not be saved; it stays disabled',
+        'TRANSPORT',
+      )
+    }
+    this.autoSwitchEnabled = true
+    this.logger.info('account', 'auto-switch preference updated', { autoSwitchAccount: true })
+    return { autoSwitchAccount: true }
+  }
+
   async models(options: { force?: boolean } = {}): Promise<AccountModelsResponse> {
     const status = await this.auth.status()
     const accountCount = status.accounts?.length ?? (status.loggedIn ? 1 : 0)
@@ -156,7 +235,7 @@ export class AccountService {
       : undefined
     const common = {
       providers: [...this.providers],
-      autoSwitchAccount: this.autoSwitchAccount,
+      autoSwitchAccount: this.autoSwitchEnabled,
       accountCount,
       ...(activeAccount ? { activeAccount } : {}),
     }
@@ -197,6 +276,8 @@ export class AccountService {
         return this.models({ force: payload?.force === true })
       case 'switch':
         return this.switch(typeof payload?.accountId === 'string' ? payload.accountId : '')
+      case 'auto-switch':
+        return this.setAutoSwitch(payload?.enabled)
     }
   }
 }

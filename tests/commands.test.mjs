@@ -89,6 +89,18 @@ test('registerCommands is a safe no-op when commands service is absent', () => {
   assert.doesNotThrow(() => dispose())
 })
 
+test('command access mode is re-evaluated per invocation when a getter is supplied', async () => {
+  let mode = 'blocked'
+  const { registered } = createCommandHarness({ accountMode: () => mode })
+  const handler = registered.get('agw').handler
+  const blocked = await handler({ rawInput: '' })
+  assert.equal(blocked.kind, 'error')
+  mode = 'enabled'
+  const allowed = await handler({ rawInput: '' })
+  assert.equal(allowed.kind, 'success')
+  assert.match(allowed.text, /signed in/)
+})
+
 test('/agw commands handle status, login, cancel, logout, import, models, refresh, and unknown action', async () => {
   const { registered } = createCommandHarness()
   const handler = registered.get('agw').handler

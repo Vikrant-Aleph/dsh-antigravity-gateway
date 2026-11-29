@@ -63,12 +63,14 @@ export async function* assembleStreamChunks(options: {
   response: Response
   signal?: AbortSignal
   idleTimeoutMs: number
+  /** Wall-clock deadline for this HTTP attempt (headers + body). */
+  deadlineAt?: number
   resolved: ResolvedRoute
   hasEmitted: { value: boolean }
   startedAt: number
   logger: GatewayLogger
 }): AsyncIterable<StreamChunk> {
-  const { response, signal, idleTimeoutMs, resolved, hasEmitted, startedAt, logger } = options
+  const { response, signal, idleTimeoutMs, deadlineAt, resolved, hasEmitted, startedAt, logger } = options
   const states: BlockState[] = []
   let current: BlockState | undefined
   let usage: ProviderUsage | undefined
@@ -98,11 +100,14 @@ export async function* assembleStreamChunks(options: {
     }
   }
 
-  for await (const sse of iterateSse(response, {
-    ...(signal !== undefined ? { signal } : {}),
-    idleTimeoutMs,
-  })) {
-    if (sse.data.trim() === '[DONE]') continue
+  let truncated = false
+  try {
+    for await (const sse of iterateSse(response, {
+      ...(signal !== undefined ? { signal } : {}),
+      idleTimeoutMs,
+      ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+    })) {
+    if (sse.data.trim() === '[DONE]') break
     const event = parseProviderEvent(sse.data)
     if (event.error !== undefined) {
       eventError = event.error
@@ -162,6 +167,23 @@ export async function* assembleStreamChunks(options: {
         }
       }
     }
+    }
+  } catch (error) {
+    // A2: a total-budget expiry keeps whatever was already delivered.
+    if (
+      isGatewayError(error) &&
+      error.code === 'TIMEOUT' &&
+      error.detail === 'total-budget' &&
+      hasEmitted.value
+    ) {
+      truncated = true
+      logger.warn('request', 'stream truncated by the total time budget', {
+        model: resolved.modelId,
+        durationMs: Date.now() - startedAt,
+      })
+    } else {
+      throw error
+    }
   }
 
   if (current !== undefined) yield endBlock(current)
@@ -213,19 +235,20 @@ export async function* assembleStreamChunks(options: {
     }
   }
   const replayState: ReplayEnvelope = {
-    response: { wireModel: resolved.route.wire, finishReason: finish ?? 'STOP' },
+    response: { wireModel: resolved.route.wire, finishReason: truncated ? 'MAX_TOKENS' : (finish ?? 'STOP') },
     blocks: states.map((state) => ({
       kind: state.kind,
       ...(state.signature !== undefined ? { signature: state.signature } : {}),
     })),
   }
-  const kind = mapFinishReason(finish, sawToolCall)
+  const kind = truncated ? 'max-tokens' : mapFinishReason(finish, sawToolCall)
   logger.info('request', 'completed', {
     model: resolved.modelId,
     wire: resolved.route.wire,
     durationMs: Date.now() - startedAt,
     blocks: states.length,
-    finish: finish ?? 'STOP',
+    finish: truncated ? 'MAX_TOKENS' : (finish ?? 'STOP'),
+    ...(truncated ? { truncated: true } : {}),
     ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
   })
   if (kind === 'error') {

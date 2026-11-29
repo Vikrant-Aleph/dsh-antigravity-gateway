@@ -24,6 +24,32 @@ test('level filtering and read order', () => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
+test('maxFiles=1 never hides a rotated sibling or grows without bound', () => {
+  const dir = tempDir()
+  try {
+    const logger = new PluginLogger({ level: 'info', dir, maxBytes: 240, maxFiles: 1 })
+    for (let i = 0; i < 40; i++) logger.info('scope', `line ${i} ${'x'.repeat(30)}`)
+    const files = fs.readdirSync(dir)
+    assert.deepEqual(files.filter((name) => name.endsWith('.log')), ['dsh-antigravity-gateway.log'])
+    assert.deepEqual(files.filter((name) => /\.\d+$/.test(name)), [])
+    assert.ok(logger.read().lines.length > 0)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('unserializable data values never break logging', () => {
+  const dir = tempDir()
+  try {
+    const logger = new PluginLogger({ level: 'info', dir, maxBytes: 64 * 1024, maxFiles: 1 })
+    const cyclic = {}
+    cyclic.self = cyclic
+    assert.doesNotThrow(() => logger.info('scope', 'still logs', { big: 10n, cyclic }))
+    const { lines } = logger.read()
+    assert.equal(lines.length, 1)
+    assert.ok(lines[0].includes('still logs'))
+    assert.ok(lines[0].includes('[unserializable]'))
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('secrets, bearer tokens, and Google token shapes are redacted', () => {
   const dir = tempDir()
   const logger = new PluginLogger({ level: 'debug', dir, maxBytes: 64 * 1024, maxFiles: 1, secrets: ['super-secret-value'] })

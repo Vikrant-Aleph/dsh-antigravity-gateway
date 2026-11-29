@@ -77,6 +77,12 @@ export function apply(
     endpoint: cfg.endpoint,
     logLevel: logger.getLevel(),
   })
+  if (cfg.dumpRequestsTo) {
+    // The dump holds conversation text, tool arguments and inline images.
+    logger.warn('plugin', 'request dump enabled: files contain conversation content; delete them after debugging', {
+      file: cfg.dumpRequestsTo,
+    })
+  }
 
   const logService = new LogService(logger)
   ctx.effect(() => registerLogAccess(ctx, logService))
@@ -94,7 +100,9 @@ export function apply(
     ...(cfg.proxyUrl ? { proxyUrl: cfg.proxyUrl } : {}),
     useSystemProxy: cfg.useSystemProxy,
   })
+  const lifecycle = new AbortController()
   ctx.effect(() => () => {
+    lifecycle.abort()
     void transport.close()
   })
 
@@ -113,7 +121,9 @@ export function apply(
   const providers = cfg.providers.length > 0 ? [...cfg.providers] : ['antigravity-gateway']
   let registration: ((() => void) & { replace?: (providers: string[]) => void }) | undefined
 
-  const cacheFile = path.join(path.dirname(cfg.credentialFile || defaultCredentialFile()), 'catalog-cache.json')
+  const dataDir = path.dirname(cfg.credentialFile || defaultCredentialFile())
+  const cacheFile = path.join(dataDir, 'catalog-cache.json')
+  const preferencesFile = path.join(dataDir, 'preferences.json')
   const catalog = new ModelCatalog(auth, transport, {
     ttlMs: cfg.catalogTtlMs,
     extraModels: cfg.extraModels,
@@ -121,6 +131,8 @@ export function apply(
     endpoints,
     cacheFile,
     onUpdated: () => {
+      // A disposed plugin must not re-announce a catalog it no longer owns.
+      if (lifecycle.signal.aborted) return
       if (typeof registration?.replace === 'function') {
         // Atomic route replacement re-announces the catalog to DSH's model
         // directory without disposing prepared calls or session selections.
@@ -145,6 +157,7 @@ export function apply(
     loginTimeoutMs: cfg.loginTimeoutMs,
     providers,
     autoSwitchAccount: cfg.autoSwitchAccount,
+    preferencesFile,
     logger,
   })
   const accountMode = accountModeFor(ctx.get?.('webServer') as WebServerLike | undefined)
@@ -163,6 +176,7 @@ export function apply(
     imageInput: cfg.imageInput,
     maxImageBytes: cfg.maxImageBytes,
     autoSwitchAccount: cfg.autoSwitchAccount,
+    getAutoSwitchAccount: () => account.getAutoSwitchAccount(),
     ...(cfg.dumpRequestsTo ? { dumpRequestsTo: cfg.dumpRequestsTo } : {}),
   })
 
@@ -212,7 +226,8 @@ export function apply(
   ctx.effect(() =>
     registerCommands(ctx, {
       account,
-      accountMode,
+      // Evaluate per command so a WebServer that mounts later is honored.
+      accountMode: () => accountModeFor(ctx.get?.('webServer') as WebServerLike | undefined),
       loginTimeoutMs: cfg.loginTimeoutMs,
       logger,
     }),
@@ -224,16 +239,19 @@ export function apply(
     ctx.effect(() => mountPromptCompatibility(ctx, (provider) => providers.includes(provider), logger))
   }
 
-  // Warm the catalog once signed in; failures stay advisory.
+  // Warm the catalog once signed in; failures stay advisory and unload cancels it.
   void auth.status().then(async (status) => {
+    if (lifecycle.signal.aborted) return
     if (!status.loggedIn) {
       logger.info('plugin', 'no stored credential; run /agw login or /agw import')
       return
     }
     try {
-      const definitions = await catalog.list()
+      const definitions = await catalog.list(lifecycle.signal)
+      if (lifecycle.signal.aborted) return
       logger.info('plugin', 'catalog ready', { models: definitions.length })
     } catch (error) {
+      if (lifecycle.signal.aborted) return
       logger.warn('plugin', 'initial catalog refresh failed', { error: String(error).slice(0, 200) })
     }
   })

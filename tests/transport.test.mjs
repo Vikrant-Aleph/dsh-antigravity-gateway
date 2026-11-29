@@ -162,6 +162,140 @@ test('systemProxy caches readings and honors enabled=false', () => {
   assert.equal(missing, undefined)
 })
 
+test('transport keeps caller fetch options separate from private POST headers and leaves the fetch body readable', async (t) => {
+  const calls = []
+  const responseText = 'data: fixture\n\n'
+  const transport = new AgyTransport({
+    proxyUrl: 'http://127.0.0.1:10808',
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, headers: new Headers(init.headers), body: init.body })
+      return sseResponse(responseText)
+    },
+  })
+  t.after(() => transport.close())
+
+  const userInfoUrl = 'https://oauth.example.test/userinfo'
+  const response = await transport.fetch(userInfoUrl, {
+    method: 'GET',
+    headers: new Headers({ Authorization: 'Bearer fixture-oauth-token', 'User-Agent': 'oauth-test' }),
+  })
+  assert.equal(response.bodyUsed, false)
+  assert.equal(await response.text(), responseText)
+
+  const privateUrl = 'https://private.example.test/v1internal:loadCodeAssist'
+  const body = '{"fixture":true}'
+  await transport.request({ url: privateUrl, accessToken: 'fixture-private-token', body })
+
+  assert.equal(calls.length, 2)
+  const [plain, privatePost] = calls
+  assert.equal(plain.url, userInfoUrl)
+  assert.equal(plain.method, 'GET')
+  assert.deepEqual(Object.fromEntries(plain.headers), {
+    authorization: 'Bearer fixture-oauth-token',
+    'user-agent': 'oauth-test',
+  })
+  assert.equal(privatePost.url, privateUrl)
+  assert.equal(privatePost.method, 'POST')
+  assert.equal(privatePost.body, body)
+  assert.equal(privatePost.headers.get('authorization'), 'Bearer fixture-private-token')
+  assert.equal(privatePost.headers.get('content-type'), 'application/json')
+  assert.equal(privatePost.headers.get('accept-encoding'), 'gzip')
+  assert.match(privatePost.headers.get('user-agent') ?? '', /^antigravity\/cli\//)
+})
+
+test('private POST maps a body getter error without changing URL or plain fetch errors', async (t) => {
+  const failure = new Error('fixture body unavailable')
+  const plainFailure = new Error('fixture fetch rejected')
+  const calls = []
+  const transport = new AgyTransport({
+    useSystemProxy: false,
+    async fetchImpl(url) { calls.push(url); throw plainFailure },
+  })
+  t.after(() => transport.close())
+
+  const privateInput = {
+    url: 'https://private.example.test/v1internal:loadCodeAssist',
+    accessToken: 'fixture-token',
+    get body() { throw failure },
+  }
+  await assert.rejects(transport.request(privateInput), (error) => {
+    assert.equal(error.code, 'TRANSPORT')
+    assert.equal(error.cause, failure)
+    return true
+  })
+  privateInput.url = 'not a URL'
+  await assert.rejects(transport.request(privateInput), { code: 'INVALID_REQUEST' })
+  assert.deepEqual(calls, [])
+
+  const plainUrl = 'https://oauth.example.test/userinfo'
+  await assert.rejects(transport.fetch(plainUrl), (error) => error === plainFailure)
+  assert.deepEqual(calls, [plainUrl])
+})
+
+test('a stream reader failure is classified as transport, not as a stall', async () => {
+  const stream = new ReadableStream({
+    pull() { throw new Error('socket reset') },
+  })
+  const response = new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+  await assert.rejects(
+    (async () => { for await (const _event of iterateSse(response, {})) { /* consume */ } })(),
+    (error) => error.code === 'TRANSPORT',
+  )
+})
+
+test('transport refuses new work after close() so unload cannot reopen the pool', async (t) => {
+  const transport = new AgyTransport({
+    useSystemProxy: false,
+    async fetchImpl() { return new Response('ok') },
+  })
+  t.after(() => transport.close())
+  await transport.close()
+  await assert.rejects(
+    transport.request({ url: 'https://private.example.test/a', accessToken: 't', body: '{}' }),
+    (error) => error.code === 'TRANSPORT',
+  )
+  await assert.rejects(transport.fetch('https://oauth.example.test/userinfo'), (error) => error.code === 'TRANSPORT')
+})
+
+test('close() aborts every pending request, not only the most recent ones', async () => {
+  const transport = new AgyTransport({
+    useSystemProxy: false,
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new Error('aborted by close')), { once: true })
+      }),
+  })
+  const pending = Array.from({ length: 20 }, () =>
+    transport.request({ url: 'https://private.example.test/a', accessToken: 't', body: '{}' }),
+  )
+  const settled = Promise.allSettled(pending)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  await transport.close()
+  const results = await settled
+  assert.equal(results.filter((result) => result.status === 'rejected').length, 20)
+})
+
+test('close() also aborts a response body that was already handed to the caller', async () => {
+  const transport = new AgyTransport({
+    useSystemProxy: false,
+    async fetchImpl(_url, init) {
+      const body = new ReadableStream({
+        start(controller) {
+          init.signal.addEventListener('abort', () => controller.error(new Error('aborted by close')), { once: true })
+          controller.enqueue(new TextEncoder().encode('data: first\n\n'))
+        },
+      })
+      return new Response(body, { status: 200 })
+    },
+  })
+  const response = await transport.request({ url: 'https://private.example.test/a', accessToken: 't', body: '{}' })
+  const reader = response.body.getReader()
+  const first = await reader.read()
+  assert.equal(first.done, false)
+  await transport.close()
+  await assert.rejects(reader.read())
+})
+
 test('transport falls back to the Windows system proxy when env and config name none', async () => {
   resetSystemProxyCache()
   const seenDispatchers = []
@@ -226,10 +360,16 @@ test('transport reuses distinct direct/proxy dispatchers without leaking and clo
     fetchImpl: async (_url, init) => {
       const d = init?.dispatcher
       if (d && !seen.includes(d)) {
+        const mark = () => { if (!closed.includes(d)) closed.push(d) }
         const origClose = d.close
         d.close = (...args) => {
-          if (typeof args[0] !== 'function') closed.push(d)
+          if (typeof args[0] !== 'function') mark()
           return origClose.apply(d, args)
+        }
+        const origDestroy = d.destroy
+        d.destroy = (...args) => {
+          mark()
+          return origDestroy.apply(d, args)
         }
         seen.push(d)
       }
@@ -263,10 +403,16 @@ test('transport evicts and closes oldest dispatcher when exceeding MAX_DISPATCHE
     fetchImpl: async (_url, init) => {
       const d = init?.dispatcher
       if (d && !created.includes(d)) {
+        const mark = () => { if (!closed.includes(d)) closed.push(d) }
         const origClose = d.close
         d.close = (...args) => {
-          if (typeof args[0] !== 'function') closed.push(d)
+          if (typeof args[0] !== 'function') mark()
           return origClose.apply(d, args)
+        }
+        const origDestroy = d.destroy
+        d.destroy = (...args) => {
+          mark()
+          return origDestroy.apply(d, args)
         }
         created.push(d)
       }

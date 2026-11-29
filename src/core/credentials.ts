@@ -9,14 +9,13 @@
  * vaults (`version: 2`) seamlessly, keeping single-account serialization in the
  * v1 shape for full backward compatibility.
  */
-import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { createHash } from 'node:crypto'
 import { CREDENTIAL_ID, CREDENTIAL_OWNER } from '../protocol/constants.js'
 import { GatewayError } from '../shared/errors.js'
-import { writeFileAtomicSync } from '../shared/fs-atomic.js'
 import { isRecord } from '../shared/guards.js'
+import { credentialFile } from './credential-file.js'
 import type { GatewayLogger } from './logger.js'
 import { noopLogger } from './logger.js'
 
@@ -127,11 +126,25 @@ function parseVault(raw: unknown): CredentialVault | undefined {
   return undefined
 }
 
-function serializeVault(vault: CredentialVault): unknown {
+type CredentialPayload = GatewayCredential | CredentialVault
+
+function serializeVault(vault: CredentialVault): CredentialPayload {
   if (vault.accounts.length === 1) {
     return toPlainCredential(vault.accounts[0]!)
   }
   return vault
+}
+
+function writeServiceGrant(service: CredentialsServiceLike, payload: CredentialPayload): Promise<unknown> {
+  return service.modifyRecord(credentialRecordKey(), async () => ({ kind: 'grant', payload }))
+}
+
+function readFileMirror(file: string): CredentialVault | undefined {
+  try {
+    return parseVault(credentialFile.read(file))
+  } catch {
+    return undefined
+  }
 }
 
 function sameAccountIdentity(existing: GatewayAccountRecord, incoming: GatewayCredential): boolean {
@@ -192,37 +205,59 @@ export class CredentialStore {
     return run
   }
 
+  /** Public read: serialized with every write so a migration and a sign-out cannot interleave. */
   async readVault(): Promise<CredentialVault | undefined> {
+    return this.withWriteLock(() => this.loadVault())
+  }
+
+  /** Read-and-maybe-migrate; callers must already hold the write lock. */
+  private async loadVault(): Promise<CredentialVault | undefined> {
     const service = this.service()
-    if (service) {
-      try {
-        const record = await service.readRecord(credentialRecordKey())
-        const parsed = parseVault(record?.payload)
-        if (parsed) return parsed
-      } catch (error) {
-        this.logger.warn('credentials', 'credential record read failed; trying file mirror', {
-          error: String(error).slice(0, 200),
-        })
+    if (!service) return readFileMirror(this.file)
+    try {
+      const record = await service.readRecord(credentialRecordKey())
+      const parsed = parseVault(record?.payload)
+      if (parsed) return parsed
+      if (record !== undefined) {
+        // The slot is occupied by a format this version cannot read. Serving
+        // the file mirror would silently substitute a different grant.
+        this.logger.warn('credentials', 'credential record format is not recognized; refusing the file mirror')
+        return undefined
       }
-      // Adopt file mirror when service holds no valid record (e.g. late service mount).
-      const mirrored = this.readFileVault()
-      if (mirrored) {
-        try {
-          await service.modifyRecord(credentialRecordKey(), async () => ({
-            kind: 'grant',
-            payload: serializeVault(mirrored),
-          }))
-          this.logger.info('credentials', 'migrated file mirror into the credential store')
-        } catch (error) {
-          this.logger.warn('credentials', 'mirror migration failed; keeping file mirror', {
-            error: String(error).slice(0, 200),
-          })
-        }
-        return mirrored
-      }
-      return undefined
+    } catch (error) {
+      this.logger.warn('credentials', 'credential record read failed; trying file mirror', {
+        error: String(error).slice(0, 200),
+      })
     }
-    return this.readFileVault()
+    // Adopt the file mirror only while the slot is genuinely empty.
+    const mirrored = readFileMirror(this.file)
+    if (!mirrored) return undefined
+    let concurrent: CredentialVault | undefined
+    let sawExisting = false
+    let wrote = false
+    try {
+      await service.modifyRecord(credentialRecordKey(), async (current) => {
+        if (current !== undefined) {
+          sawExisting = true
+          concurrent = parseVault(current.payload)
+          return undefined
+        }
+        wrote = true
+        return { kind: 'grant', payload: serializeVault(mirrored) }
+      })
+    } catch (error) {
+      this.logger.warn('credentials', 'mirror migration failed; keeping file mirror', {
+        error: String(error).slice(0, 200),
+      })
+    }
+    if (sawExisting) {
+      // The service wins, including a record this version cannot parse (then: no vault).
+      return concurrent
+    }
+    if (wrote) {
+      this.logger.info('credentials', 'migrated file mirror into the credential store')
+    }
+    return mirrored
   }
 
   async readActiveAccount(): Promise<GatewayAccountRecord | undefined> {
@@ -245,7 +280,7 @@ export class CredentialStore {
   async write(credential: GatewayCredential): Promise<void> {
     if (!isCredential(credential)) throw new Error('refusing to store a credential without a refresh token')
     await this.withWriteLock(async () => {
-      const existing = await this.readVault()
+      const existing = await this.loadVault()
       const plain = toPlainCredential(credential)
       if (!existing) {
         const id = deriveAccountId(plain)
@@ -267,7 +302,7 @@ export class CredentialStore {
   async updateAccount(accountId: string, credential: GatewayCredential): Promise<void> {
     if (!isCredential(credential)) throw new Error('refusing to store a credential without a refresh token')
     await this.withWriteLock(async () => {
-      const existing = await this.readVault()
+      const existing = await this.loadVault()
       if (!existing) return
       const idx = existing.accounts.findIndex((a) => a.id === accountId)
       if (idx === -1) return
@@ -281,11 +316,19 @@ export class CredentialStore {
     })
   }
 
-  async addAccount(credential: GatewayCredential, options: { activate?: boolean } = {}): Promise<GatewayAccountRecord> {
+  async addAccount(
+    credential: GatewayCredential,
+    options: { activate?: boolean; commitGuard?: () => boolean } = {},
+  ): Promise<GatewayAccountRecord> {
     if (!isCredential(credential)) throw new Error('refusing to store a credential without a refresh token')
     return this.withWriteLock(async () => {
       const plain = toPlainCredential(credential)
-      const existing = await this.readVault()
+      const existing = await this.loadVault()
+      // The guard re-runs after the read/lock wait, so a cancellation during
+      // that wait cannot slip a credential into storage.
+      if (options.commitGuard && !options.commitGuard()) {
+        throw new GatewayError('The sign-in was cancelled before the credential was stored', 'ABORTED')
+      }
       const activate = options.activate !== false
       if (!existing) {
         const id = deriveAccountId(plain)
@@ -323,7 +366,7 @@ export class CredentialStore {
 
   async setActiveAccount(accountId: string): Promise<GatewayAccountRecord> {
     return this.withWriteLock(async () => {
-      const existing = await this.readVault()
+      const existing = await this.loadVault()
       const target = existing?.accounts.find((a) => a.id === accountId)
       if (!existing || !target) {
         throw new GatewayError(`Account "${accountId}" is not signed in`, 'MISSING_CREDENTIAL')
@@ -336,11 +379,14 @@ export class CredentialStore {
     })
   }
 
-  async switchAccountIfCurrent(expectedActiveId: string, nextAccountId: string): Promise<boolean> {
+  async switchAccountIfCurrent(expectedActiveId: string, nextAccountId: string, guard?: () => boolean): Promise<boolean> {
     return this.withWriteLock(async () => {
-      const existing = await this.readVault()
+      // Re-check the caller's guard after the lock wait and before any write.
+      if (guard && !guard()) return false
+      const existing = await this.loadVault()
       if (!existing || existing.activeAccountId !== expectedActiveId) return false
       if (!existing.accounts.some((a) => a.id === nextAccountId)) return false
+      if (guard && !guard()) return false
       existing.activeAccountId = nextAccountId
       await this.persistVault(existing)
       return true
@@ -349,7 +395,7 @@ export class CredentialStore {
 
   async removeAccount(accountId?: string): Promise<{ removed: boolean; removedId?: string; nextActiveId?: string }> {
     return this.withWriteLock(async () => {
-      const existing = await this.readVault()
+      const existing = await this.loadVault()
       if (!existing) return { removed: false }
       const targetId = accountId ?? existing.activeAccountId
       const remaining = existing.accounts.filter((a) => a.id !== targetId)
@@ -376,46 +422,91 @@ export class CredentialStore {
   }
 
   private async deleteUnchecked(): Promise<void> {
+    // Runs under the write lock, which a mirror migration also takes, so a
+    // migration can never be approved mid-delete and commit afterwards.
     const service = this.service()
+    let serviceState: { present: boolean; payload?: CredentialPayload; raw?: unknown } = { present: false }
     if (service) {
       try {
         await service.deleteRecord(credentialRecordKey())
       } catch (error) {
         this.logger.warn('credentials', 'credential record delete failed', { error: String(error).slice(0, 200) })
       }
+      // A throw does not prove the record is gone, and an unparseable record is
+      // still a record that wins on read.
+      serviceState = await this.readServiceState(service)
     }
     try {
-      if (fs.existsSync(this.file)) fs.unlinkSync(this.file)
+      credentialFile.remove(this.file)
+    } catch (error) {
+      this.logger.warn('credentials', 'credential mirror delete failed', { error: String(error).slice(0, 200) })
+    }
+    let mirrorRemains = false
+    try {
+      mirrorRemains = credentialFile.exists(this.file)
     } catch {
-      // Best effort.
+      mirrorRemains = true
+    }
+    if (serviceState.present) {
+      // Keep both backends describing the same still-signed-in state when we can.
+      if (!mirrorRemains && serviceState.raw !== undefined) {
+        try {
+          credentialFile.write(this.file, serviceState.raw)
+        } catch {
+          // The service record alone still holds the grant.
+        }
+      }
+      throw new GatewayError(
+        'The account credential is still present in the host credential store; sign-out is not confirmed',
+        'TRANSPORT',
+      )
+    }
+    if (mirrorRemains) {
+      throw new GatewayError('The credential file mirror could not be removed; sign-out is not confirmed', 'TRANSPORT')
+    }
+  }
+
+  /** Whether the host still holds any record, even one this version cannot parse. */
+  private async readServiceState(
+    service: CredentialsServiceLike,
+  ): Promise<{ present: boolean; payload?: CredentialPayload; raw?: unknown }> {
+    try {
+      const record = await service.readRecord(credentialRecordKey())
+      if (record === undefined) return { present: false }
+      const payload = parseVault(record.payload) !== undefined ? (record.payload as CredentialPayload) : undefined
+      return {
+        present: true,
+        ...(payload !== undefined ? { payload } : {}),
+        ...(record.payload !== undefined ? { raw: record.payload } : {}),
+      }
+    } catch (error) {
+      this.logger.warn('credentials', 'credential record state unreadable after delete', {
+        error: String(error).slice(0, 200),
+      })
+      throw new GatewayError(
+        'The host credential store state could not be verified after sign-out; sign-out is not confirmed',
+        'TRANSPORT',
+        { cause: error },
+      )
     }
   }
 
   private async persistVault(vault: CredentialVault): Promise<void> {
     const payload = serializeVault(vault)
+    // Mirror first: it is the only durable copy if the service write fails.
+    credentialFile.write(this.file, payload)
     const service = this.service()
-    if (service) {
-      try {
-        await service.modifyRecord(credentialRecordKey(), async () => ({
-          kind: 'grant',
-          payload,
-        }))
-      } catch (error) {
-        this.logger.warn('credentials', 'credential record write failed; file mirror still holds the grant', {
-          error: String(error).slice(0, 200),
-        })
-      }
-    }
-    writeFileAtomicSync(this.file, JSON.stringify(payload, null, 2), { mode: 0o600 })
-  }
-
-  private readFileVault(): CredentialVault | undefined {
+    if (!service) return
     try {
-      if (!fs.existsSync(this.file)) return undefined
-      const value: unknown = JSON.parse(fs.readFileSync(this.file, 'utf8'))
-      return parseVault(value)
-    } catch {
-      return undefined
+      await writeServiceGrant(service, payload)
+    } catch (error) {
+      // Never delete the service record here: a concurrent writer may own a newer
+      // grant. Report the failure instead of guessing which copy should win.
+      throw new GatewayError(
+        'The host credential store rejected the new grant; the change is not in effect',
+        'TRANSPORT',
+        { cause: error },
+      )
     }
   }
 }

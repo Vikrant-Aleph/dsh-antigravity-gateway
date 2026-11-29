@@ -18,6 +18,7 @@ import {
 } from '../protocol/constants.js'
 import { GatewayError } from '../shared/errors.js'
 import type { FetchLike } from './transport/index.js'
+import { readBoundedText } from './transport/index.js'
 
 export interface OAuthClientCredentials {
   clientId: string
@@ -111,20 +112,29 @@ function parseTokenBody(value: unknown, startedAt: number): TokenResponse {
   }
 }
 
+/** Bound the whole token exchange (headers and body) so a stalled body cannot hang login. */
+function withBodyDeadline(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(30_000)
+  if (!signal) return timeout
+  return AbortSignal.any([signal, timeout])
+}
+
 async function postTokenForm(fetchImpl: FetchLike, form: Record<string, string>, signal?: AbortSignal): Promise<TokenResponse> {
   const startedAt = Date.now()
+  const bounded = withBodyDeadline(signal)
   let response: Response
   try {
     response = await fetchImpl(GOOGLE_TOKEN_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams(form).toString(),
-      ...(signal ? { signal } : {}),
+      signal: bounded,
     })
   } catch (error) {
     throw new GatewayError('Google token endpoint unreachable', 'TRANSPORT', { cause: error })
   }
-  const text = await response.text().catch(() => '')
+  // Bound the token body: a hostile or broken endpoint must not stream forever.
+  const text = await readBoundedText(response, 64 * 1024, bounded).catch(() => '')
   if (!response.ok) {
     let code = 'AUTH'
     try {
@@ -211,12 +221,24 @@ export function startCallbackServer(
   return new Promise<CallbackServer>((resolveServer, rejectServer) => {
     let settle: ((result: CallbackResult) => void) | undefined
     let fail: ((error: Error) => void) | undefined
+    let serverSettled = false
     const completed = new Promise<CallbackResult>((resolve, reject) => {
       settle = resolve
       fail = reject
     })
     // Avoid unhandled rejection when nobody awaits `completed` after a close.
     completed.catch(() => {})
+
+    /** Settle both the pending flow and the listener promise exactly once. */
+    const abortServer = (error: GatewayError): void => {
+      if (serverSettled) {
+        fail?.(error)
+        return
+      }
+      serverSettled = true
+      fail?.(error)
+      rejectServer(error)
+    }
 
     const server = http.createServer((request, response) => {
       const url = new URL(request.url ?? '/', 'http://localhost')
@@ -247,12 +269,12 @@ export function startCallbackServer(
     })
 
     const timeout = setTimeout(() => {
-      fail?.(new GatewayError('Antigravity sign-in timed out waiting for the browser callback', 'TIMEOUT'))
+      abortServer(new GatewayError('Antigravity sign-in timed out waiting for the browser callback', 'TIMEOUT'))
       close()
     }, options.timeoutMs)
 
     const onAbort = () => {
-      fail?.(new GatewayError('Antigravity sign-in was cancelled', 'ABORTED'))
+      abortServer(new GatewayError('Antigravity sign-in was cancelled', 'ABORTED'))
       close()
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
@@ -271,10 +293,14 @@ export function startCallbackServer(
     server.once('error', (error) => {
       clearTimeout(timeout)
       options.signal?.removeEventListener('abort', onAbort)
+      if (serverSettled) return
+      serverSettled = true
       rejectServer(new GatewayError(`Cannot bind the OAuth callback port: ${String(error)}`, 'TRANSPORT', { cause: error }))
     })
     server.listen(options.port, '127.0.0.1', () => {
       const address = server.address() as AddressInfo | null
+      if (serverSettled) return
+      serverSettled = true
       resolveServer({
         completed,
         port: address?.port ?? options.port,

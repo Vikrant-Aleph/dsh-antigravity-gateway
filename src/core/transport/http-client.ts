@@ -39,6 +39,8 @@ export class AgyTransport {
   private readonly systemProxyReader: () => { enabled: boolean; server?: string } | undefined
   private readonly dispatchers = new Map<string, Dispatcher>()
   private readonly explicitProxy?: string
+  private readonly shutdown = new AbortController()
+  private closed = false
 
   constructor(options: TransportOptions = {}) {
     this.options = {
@@ -88,11 +90,20 @@ export class AgyTransport {
     return created
   }
 
-  /** Close all pooled connections (plugin unload). */
+  /** Close all pooled connections (plugin unload); destroys sockets, never waits for them. */
   async close(): Promise<void> {
+    this.closed = true
+    // One shared signal reaches every in-flight request, including open bodies.
+    this.shutdown.abort(new Error('transport closed'))
     const all = Array.from(this.dispatchers.values())
     this.dispatchers.clear()
-    await Promise.allSettled(all.map((dispatcher) => dispatcher.close()))
+    await Promise.allSettled(
+      all.map((dispatcher) => (typeof dispatcher.destroy === 'function' ? dispatcher.destroy() : dispatcher.close())),
+    )
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new GatewayError('The Antigravity transport is shutting down', 'TRANSPORT')
   }
 
   /**
@@ -100,24 +111,18 @@ export class AgyTransport {
    * (used for Google OAuth token/userinfo calls without forcing CLI headers).
    */
   async fetch(inputUrl: string, init: RequestInit = {}): Promise<Response> {
+    this.assertOpen()
     const url = new URL(inputUrl)
-    const timeoutMs = Math.min(this.options.requestTimeoutMs, 30_000)
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new Error('request timeout')), timeoutMs)
-    const outer = init.signal ?? undefined
-    const onAbort = () => controller.abort(outer?.reason)
-    outer?.addEventListener('abort', onAbort, { once: true })
-    if (outer?.aborted) controller.abort(outer.reason)
+    const wait = watchResponseHeaders(init.signal, Math.min(this.options.requestTimeoutMs, 30_000))
     try {
       return await this.fetchImpl(inputUrl, {
         ...init,
-        signal: controller.signal,
+        signal: AbortSignal.any([wait.signal, this.shutdown.signal]),
         // @ts-expect-error undici accepts a dispatcher on RequestInit
         dispatcher: this.dispatcherFor(url),
       })
     } finally {
-      clearTimeout(timer)
-      outer?.removeEventListener('abort', onAbort)
+      wait.dispose()
     }
   }
 
@@ -131,6 +136,7 @@ export class AgyTransport {
     body: string
     signal?: AbortSignal
   }): Promise<Response> {
+    this.assertOpen()
     let url: URL
     try {
       url = new URL(input.url)
@@ -146,39 +152,60 @@ export class AgyTransport {
       'Content-Type': 'application/json',
       'Accept-Encoding': 'gzip',
     }
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(new Error('request timeout')), this.options.requestTimeoutMs)
-    const onOuterAbort = () => controller.abort(input.signal?.reason)
-    input.signal?.addEventListener('abort', onOuterAbort, { once: true })
-    if (input.signal?.aborted) controller.abort(input.signal.reason)
+    const wait = watchResponseHeaders(input.signal, this.options.requestTimeoutMs)
     try {
-      const response = await this.fetchImpl(input.url, {
+      return await this.fetchImpl(input.url, {
         method: 'POST',
         headers,
         body: input.body,
-        signal: controller.signal,
+        signal: AbortSignal.any([wait.signal, this.shutdown.signal]),
         // @ts-expect-error undici accepts a dispatcher on RequestInit
         dispatcher: this.dispatcherFor(url),
       })
-      return response
     } catch (error) {
-      if (input.signal?.aborted) {
-        throw new GatewayError('The Antigravity request was cancelled', 'ABORTED', { cause: error })
-      }
-      const detail = describeTransportFailure(error)
-      if (/timeout|timed out|aborted/i.test(detail)) {
-        throw new GatewayError(`Antigravity request timed out: ${detail}`, 'TIMEOUT', { cause: error })
-      }
-      throw new GatewayError(`Antigravity transport failure: ${detail}`, 'TRANSPORT', { cause: error })
+      if (this.closed) throw new GatewayError('The Antigravity transport is shutting down', 'TRANSPORT', { cause: error })
+      throw requestFailure(error, input.signal)
     } finally {
-      clearTimeout(timeout)
-      input.signal?.removeEventListener('abort', onOuterAbort)
+      wait.dispose()
     }
   }
 
   get idleTimeoutMs(): number {
     return this.options.idleTimeoutMs
   }
+
+  /** Total per-attempt budget the caller should honor for headers plus body. */
+  get requestTimeoutMs(): number {
+    return this.options.requestTimeoutMs
+  }
+}
+
+/** Share only synchronous setup/cleanup; each caller awaits fetch itself. */
+function watchResponseHeaders(outer: AbortSignal | null | undefined, timeoutMs: number) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error('request timeout')), timeoutMs)
+  const onAbort = () => controller.abort(outer?.reason)
+  outer?.addEventListener('abort', onAbort, { once: true })
+  if (outer?.aborted) controller.abort(outer.reason)
+  return {
+    controller,
+    signal: controller.signal,
+    dispose() {
+      clearTimeout(timer)
+      outer?.removeEventListener('abort', onAbort)
+    },
+  }
+}
+
+function requestFailure(error: unknown, signal?: AbortSignal): GatewayError {
+  if (signal?.aborted) {
+    return new GatewayError('The Antigravity request was cancelled', 'ABORTED', { cause: error })
+  }
+  const detail = describeTransportFailure(error)
+  if (/timeout|timed out|aborted/i.test(detail)) {
+    return new GatewayError(`Antigravity request timed out: ${detail}`, 'TIMEOUT', { cause: error })
+  }
+  return new GatewayError(`Antigravity transport failure: ${detail}`, 'TRANSPORT', { cause: error })
 }
 
 /** Surface the undici cause chain (codes like UND_ERR_CONNECT_TIMEOUT) in messages. */

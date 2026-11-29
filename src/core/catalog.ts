@@ -55,9 +55,12 @@ export {
 const MAX_CATALOG_BYTES = 512 * 1024
 const ERROR_RETRY_COOLDOWN_MS = 10_000
 const DEFAULT_QUOTA_COOLDOWN_MS = 60_000
+export const DEFAULT_PROBE_TIMEOUT_MS = 6_000
+export const DEFAULT_PROBE_TOTAL_BUDGET_MS = 14_000
 
 export interface CatalogOptions {
   ttlMs?: number
+  probeTimeoutMs?: number
   extraModels?: readonly string[]
   logger?: GatewayLogger
   endpoints?: readonly string[]
@@ -86,6 +89,8 @@ export class ModelCatalog {
   private readonly auth: AuthManager
   private readonly transport: AgyTransport
   private readonly ttlMs: number
+  private readonly probeTimeoutMs: number
+  private readonly probeTotalBudgetMs: number
   private readonly extraModels: readonly string[]
   private readonly logger: GatewayLogger
   private readonly endpoints: readonly string[]
@@ -105,6 +110,11 @@ export class ModelCatalog {
     this.auth = auth
     this.transport = transport
     this.ttlMs = options.ttlMs ?? 30_000
+    this.probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS
+    this.probeTotalBudgetMs =
+      options.probeTimeoutMs !== undefined
+        ? this.probeTimeoutMs * Math.max(1, (options.endpoints ?? ANTIGRAVITY_ENDPOINT_FALLBACKS).length)
+        : DEFAULT_PROBE_TOTAL_BUDGET_MS
     this.extraModels = options.extraModels ?? []
     this.logger = options.logger ?? noopLogger
     this.endpoints = options.endpoints ?? ANTIGRAVITY_ENDPOINT_FALLBACKS
@@ -410,10 +420,18 @@ export class ModelCatalog {
       throw new GatewayError('Live model catalog recently failed; using cached snapshot briefly', 'TRANSPORT')
     }
 
+    const startedBudget = Date.now()
     let credential
     try {
-      credential = await this.auth.getCredential()
+      // The caller's whole wait is bounded; cancelling this waiter detaches from
+      // the shared token refresh instead of aborting it for everyone.
+      credential = await this.auth.getCredential(AbortSignal.timeout(this.probeTotalBudgetMs))
     } catch (error) {
+      if (isGatewayError(error) && (error.code === 'ABORTED' || error.code === 'TIMEOUT')) {
+        // A cold credential that cannot arrive in time degrades like a transport
+        // failure instead of surfacing a misleading auth error.
+        throw new GatewayError('Model discovery could not obtain a credential within its budget', 'TRANSPORT')
+      }
       if (this.generation === gen && isGatewayError(error) && (error.code === 'TRANSPORT' || error.code === 'TIMEOUT')) {
         const state = this.stateFor(preKey)
         state.lastErrorAt = Date.now()
@@ -438,8 +456,34 @@ export class ModelCatalog {
     }
 
     let parsed: ParsedLiveCatalog
+    let tier: AccountTierInfo | undefined = force ? undefined : state.report?.tier
+    let quotaGroups: QuotaGroupSummary[] = force ? [] : state.quotaGroups
+    let fullReport = state.fullReport
     try {
-      parsed = await this.probeAvailableModels(credential.accessToken, credential.projectId)
+      if (includeTierAndQuota) {
+        // Whatever the credential wait already consumed comes out of the budget.
+        const remainingBudget = Math.max(1_000, this.probeTotalBudgetMs - (Date.now() - startedBudget))
+        const tierSignal = AbortSignal.timeout(remainingBudget)
+        const [probedParsed, fetchedTier, fetchedQuota] = await Promise.all([
+          this.probeAvailableModels(credential.accessToken, credential.projectId, undefined, remainingBudget),
+          typeof this.auth.getAccountTier === 'function'
+            ? this.auth.getAccountTier(tierSignal, force).catch(() => undefined)
+            : Promise.resolve(undefined),
+          this.probeQuotaSummary(credential.accessToken, credential.projectId, undefined, remainingBudget).catch(() => []),
+        ])
+        parsed = probedParsed
+        if (fetchedTier !== undefined) tier = fetchedTier
+        if (fetchedQuota.length > 0) quotaGroups = fetchedQuota
+        fullReport = true
+      } else {
+        parsed = await this.probeAvailableModels(
+          credential.accessToken,
+          credential.projectId,
+          undefined,
+          Math.max(1_000, this.probeTotalBudgetMs - (Date.now() - startedBudget)),
+        )
+        fullReport = false
+      }
       if (this.generation === gen) state.lastErrorAt = 0
     } catch (error) {
       if (this.generation === gen) {
@@ -447,23 +491,6 @@ export class ModelCatalog {
         this.lastAccountKey = key
       }
       throw error
-    }
-
-    let tier: AccountTierInfo | undefined = force ? undefined : state.report?.tier
-    let quotaGroups: QuotaGroupSummary[] = force ? [] : state.quotaGroups
-    let fullReport = state.fullReport
-    if (includeTierAndQuota) {
-      const [fetchedTier, fetchedQuota] = await Promise.all([
-        typeof this.auth.getAccountTier === 'function'
-          ? this.auth.getAccountTier(undefined, force).catch(() => undefined)
-          : Promise.resolve(undefined),
-        this.probeQuotaSummary(credential.accessToken, credential.projectId).catch(() => []),
-      ])
-      if (fetchedTier !== undefined) tier = fetchedTier
-      if (fetchedQuota.length > 0) quotaGroups = fetchedQuota
-      fullReport = true
-    } else {
-      fullReport = false
     }
 
     const checkedAt = new Date().toISOString()
@@ -540,11 +567,28 @@ export class ModelCatalog {
     }
   }
 
-  private async probeAvailableModels(accessToken: string, projectId: string | undefined, signal?: AbortSignal): Promise<ParsedLiveCatalog> {
+  private async probeAvailableModels(
+    accessToken: string,
+    projectId: string | undefined,
+    signal?: AbortSignal,
+    budgetMs: number = this.probeTotalBudgetMs,
+  ): Promise<ParsedLiveCatalog> {
     let lastError: unknown
+    const deadline = Date.now() + budgetMs
     for (const endpoint of this.endpoints) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      const attemptTimeoutMs = Math.min(this.probeTimeoutMs, remaining)
       try {
-        const value = await this.postJson(endpoint, PATH_AVAILABLE_MODELS, accessToken, projectId ? { project: projectId } : {}, projectId !== undefined, signal)
+        const value = await this.postJson(
+          endpoint,
+          PATH_AVAILABLE_MODELS,
+          accessToken,
+          projectId ? { project: projectId } : {},
+          projectId !== undefined,
+          attemptTimeoutMs,
+          signal,
+        )
         return parseLiveCatalog(value)
       } catch (error) {
         lastError = error
@@ -555,10 +599,27 @@ export class ModelCatalog {
     throw lastError instanceof Error ? lastError : new GatewayError('Live model catalog unavailable', 'TRANSPORT')
   }
 
-  private async probeQuotaSummary(accessToken: string, projectId: string | undefined, signal?: AbortSignal): Promise<QuotaGroupSummary[]> {
+  private async probeQuotaSummary(
+    accessToken: string,
+    projectId: string | undefined,
+    signal?: AbortSignal,
+    budgetMs: number = this.probeTotalBudgetMs,
+  ): Promise<QuotaGroupSummary[]> {
+    const deadline = Date.now() + budgetMs
     for (const endpoint of this.endpoints) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      const attemptTimeoutMs = Math.min(this.probeTimeoutMs, remaining)
       try {
-        const value = await this.postJson(endpoint, PATH_QUOTA, accessToken, projectId ? { project: projectId } : {}, false, signal)
+        const value = await this.postJson(
+          endpoint,
+          PATH_QUOTA,
+          accessToken,
+          projectId ? { project: projectId } : {},
+          false,
+          attemptTimeoutMs,
+          signal,
+        )
         return parseQuotaSummary(value)
       } catch (error) {
         if (isGatewayError(error) && error.code === 'ABORTED') throw error
@@ -573,41 +634,62 @@ export class ModelCatalog {
     accessToken: string,
     body: Record<string, unknown>,
     retryEmptyOn403: boolean,
+    timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    let response = await this.transport.request({
-      url: `${endpoint}${apiPath}`,
-      accessToken,
-      body: JSON.stringify(body),
-      ...(signal ? { signal } : {}),
-    })
-    if (response.status === 403 && retryEmptyOn403) {
-      const retry = await this.transport.request({
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new Error('catalog probe timeout'))
+    }, timeoutMs)
+    const onOuterAbort = () => controller.abort(signal?.reason)
+    signal?.addEventListener('abort', onOuterAbort, { once: true })
+    if (signal?.aborted) controller.abort(signal.reason)
+
+    try {
+      let response = await this.transport.request({
         url: `${endpoint}${apiPath}`,
         accessToken,
-        body: JSON.stringify({}),
-        ...(signal ? { signal } : {}),
+        body: JSON.stringify(body),
+        signal: controller.signal,
       })
-      if (retry.ok) {
+      if (response.status === 403 && retryEmptyOn403) {
+        const retry = await this.transport.request({
+          url: `${endpoint}${apiPath}`,
+          accessToken,
+          body: JSON.stringify({}),
+          signal: controller.signal,
+        })
+        if (retry.ok) {
+          await cancelResponse(response)
+          response = retry
+        } else {
+          await cancelResponse(retry)
+        }
+      }
+      if (!response.ok) {
+        const text = await readBoundedText(response, 8192, controller.signal).catch(() => '')
         await cancelResponse(response)
-        response = retry
-      } else {
-        await cancelResponse(retry)
+        if (response.status === 401 || response.status === 403) {
+          throw new GatewayError('Antigravity rejected the credential during model discovery', 'AUTH', { status: response.status })
+        }
+        throw new GatewayError(`Catalog endpoint failed (${response.status}): ${text.slice(0, 200)}`, 'TRANSPORT', { status: response.status })
       }
-    }
-    if (!response.ok) {
-      const text = await readBoundedText(response, 8192, signal).catch(() => '')
-      await cancelResponse(response)
-      if (response.status === 401 || response.status === 403) {
-        throw new GatewayError('Antigravity rejected the credential during model discovery', 'AUTH', { status: response.status })
+      const text = await readBoundedText(response, MAX_CATALOG_BYTES, controller.signal)
+      try {
+        return JSON.parse(text)
+      } catch {
+        throw new GatewayError('The Antigravity live model catalog was not JSON', 'PROTOCOL_DRIFT')
       }
-      throw new GatewayError(`Catalog endpoint failed (${response.status}): ${text.slice(0, 200)}`, 'TRANSPORT', { status: response.status })
-    }
-    const text = await readBoundedText(response, MAX_CATALOG_BYTES, signal)
-    try {
-      return JSON.parse(text)
-    } catch {
-      throw new GatewayError('The Antigravity live model catalog was not JSON', 'PROTOCOL_DRIFT')
+    } catch (error) {
+      if (timedOut && !signal?.aborted) {
+        throw new GatewayError(`Antigravity catalog probe timed out after ${timeoutMs}ms`, 'TIMEOUT', { cause: error })
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onOuterAbort)
     }
   }
 

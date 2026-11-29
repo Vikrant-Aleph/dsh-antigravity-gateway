@@ -16,7 +16,7 @@ export type { CommandContext }
 
 export interface CommandDeps {
   account: AccountService
-  accountMode: 'enabled' | 'blocked'
+  accountMode: 'enabled' | 'blocked' | (() => 'enabled' | 'blocked')
   loginTimeoutMs: number
   logger?: GatewayLogger
 }
@@ -39,7 +39,8 @@ async function run(deps: CommandDeps, rawInput: string): Promise<{ kind: 'succes
   const tokens = rawInput.trim().split(/\s+/).filter(Boolean)
   const action = tokens[0]?.toLowerCase() || 'status'
   const arg = tokens[1]
-  if (deps.accountMode === 'blocked') {
+  const mode = typeof deps.accountMode === 'function' ? deps.accountMode() : deps.accountMode
+  if (mode === 'blocked') {
     return { kind: 'error', text: LOOPBACK_REQUIRED_MESSAGE }
   }
   try {

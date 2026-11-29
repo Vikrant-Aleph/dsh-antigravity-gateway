@@ -6,7 +6,7 @@
 export const RPC_CHANNEL = '/api' as const
 
 export const ACCOUNT_RPC_NAMESPACE = 'antigravity-gateway-account' as const
-export const ACCOUNT_ENDPOINTS = ['status', 'login', 'cancel', 'logout', 'import', 'models', 'switch'] as const
+export const ACCOUNT_ENDPOINTS = ['status', 'login', 'cancel', 'logout', 'import', 'models', 'switch', 'auto-switch'] as const
 export type AccountEndpoint = (typeof ACCOUNT_ENDPOINTS)[number]
 
 export const LOG_RPC_NAMESPACE = 'antigravity-gateway-logs' as const

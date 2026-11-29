@@ -43,6 +43,9 @@ const CAPACITY_RETRY_BASE_DELAY_MS = 1500
 const CAPACITY_RETRY_MAX_DELAY_MS = 8000
 const MAX_ERROR_BODY_BYTES = 64 * 1024
 
+/** Cap for the opt-in request dump; the file holds conversation content. */
+const DUMP_MAX_BYTES = 8 * 1024 * 1024
+
 export interface AdapterOptions {
   providers: readonly string[]
   auth: AuthManager
@@ -56,8 +59,12 @@ export interface AdapterOptions {
   maxImageBytes?: number
   /** Diagnostic: append every outgoing envelope to this file. Never default. */
   dumpRequestsTo?: string
-  /** Automatically switch to another account when quota is exhausted. @default true */
+  /** Test seam: cap for the diagnostic dump. @default 8 MiB */
+  dumpMaxBytes?: number
+  /** Automatically switch to another account when quota is exhausted. @default false */
   autoSwitchAccount?: boolean
+  /** Dynamic runtime getter for auto-switch preference (overrides static flag when provided). */
+  getAutoSwitchAccount?: () => boolean
   /** Test seam: override base delay for 503 capacity backoff. */
   capacityRetryBaseDelayMs?: number
 }
@@ -76,10 +83,17 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+function canRetryBeforeOutput(hasEmitted: boolean, signal?: AbortSignal): boolean {
+  return !hasEmitted && !signal?.aborted
+}
+
 export class AntigravityGatewayAdapter extends LlmAdapter {
   private readonly options: AdapterOptions
   private readonly logger: GatewayLogger
   private readonly sessions = new RequestSessionStore()
+  private dumpCapped = false
+  /** Serializes the dump's check-and-append so concurrent streams share one cap. */
+  private dumpQueue: Promise<void> = Promise.resolve()
 
   constructor(options: AdapterOptions) {
     super()
@@ -89,6 +103,11 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
 
   private owns(provider: string): boolean {
     return this.options.providers.includes(provider)
+  }
+
+  /** Read the preference when a failover is about to happen, not when the stream starts. */
+  private autoSwitchEnabled(): boolean {
+    return this.options.getAutoSwitchAccount?.() ?? this.options.autoSwitchAccount ?? false
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -156,6 +175,38 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
     }
   }
 
+  /** Best-effort diagnostic dump; the check and the append are serialized. */
+  private writeDump(line: string): Promise<void> {
+    const run = this.dumpQueue.then(async () => {
+      const file = this.options.dumpRequestsTo
+      if (!file) return
+      const maxBytes = this.options.dumpMaxBytes ?? DUMP_MAX_BYTES
+      const { appendFile, chmod, stat } = await import('node:fs/promises')
+      const lineBytes = Buffer.byteLength(line)
+      const info = await stat(file).catch(() => undefined)
+      // Fix the mode of an existing dump first, even when it is already full.
+      if (info !== undefined) await chmod(file, 0o600).catch(() => {})
+      const existing = info?.size ?? 0
+      if (existing + lineBytes > maxBytes) {
+        // The cap covers the first entry too: one oversized envelope is skipped.
+        if (!this.dumpCapped) {
+          this.dumpCapped = true
+          this.logger.warn('request', 'request dump reached its size cap; request not written', {
+            file,
+            maxBytes,
+            bytes: lineBytes,
+          })
+        }
+        return
+      }
+      await appendFile(file, line, { encoding: 'utf8', mode: 0o600 })
+    }).catch(() => {
+      // Diagnostic dump is best-effort.
+    })
+    this.dumpQueue = run
+    return run
+  }
+
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (!this.owns(options.provider)) {
       throw new LlmError('The Antigravity gateway received an unknown provider route', 'NO_ADAPTER')
@@ -173,7 +224,6 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
     }
 
     const hasEmitted = { value: false }
-    const autoSwitch = this.options.autoSwitchAccount ?? true
     const triedAccountIds = new Set<string>()
     let authReplayed = false
     let capacityAttempt = 0
@@ -184,23 +234,23 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
       failedAccountKey: string,
       cooldownUntilMs: number,
     ): Promise<boolean> => {
+      // The last check before any replay: preference, cancellation and output.
+      const stillAllowed = (): boolean =>
+        this.autoSwitchEnabled() && canRetryBeforeOutput(hasEmitted.value, signal)
       this.options.catalog.markAccountQuotaExhausted?.(failedAccountKey, resolved.modelId, cooldownUntilMs)
       if (failedAccountId) triedAccountIds.add(failedAccountId)
-      if (
-        !autoSwitch ||
-        hasEmitted.value ||
-        signal?.aborted ||
-        typeof this.options.auth.listAccounts !== 'function'
-      ) {
+      if (!stillAllowed() || typeof this.options.auth.listAccounts !== 'function') {
         return false
       }
       const accounts = await this.options.auth.listAccounts()
       if (accounts.length <= 1) return false
 
       const status = typeof this.options.auth.status === 'function' ? await this.options.auth.status() : undefined
+      // Preferences and the caller can change during those awaits.
+      if (!stillAllowed()) return false
       const currentActiveId = status?.activeAccountId
       if (failedAccountId && currentActiveId && currentActiveId !== failedAccountId && !triedAccountIds.has(currentActiveId)) {
-        return true
+        return stillAllowed()
       }
 
       const candidate = this.options.catalog.selectBestAccountForModel?.(
@@ -213,22 +263,20 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
 
       let switched = false
       if (failedAccountId && typeof this.options.auth.switchAccountIfCurrent === 'function') {
-        switched = await this.options.auth.switchAccountIfCurrent(failedAccountId, candidate.id)
+        switched = await this.options.auth.switchAccountIfCurrent(failedAccountId, candidate.id, stillAllowed)
         if (!switched) {
           const latest = await this.options.auth.status?.()
           if (latest?.activeAccountId && latest.activeAccountId !== failedAccountId && !triedAccountIds.has(latest.activeAccountId)) {
-            return true
+            return stillAllowed()
           }
-          if (typeof this.options.auth.switchAccount === 'function') {
-            await this.options.auth.switchAccount(candidate.id)
-            switched = true
-          }
+          // A concurrent manual switch owns the active account; never override it.
+          return false
         }
       } else if (typeof this.options.auth.switchAccount === 'function') {
         await this.options.auth.switchAccount(candidate.id)
         switched = true
       }
-      if (!switched) return false
+      if (!switched || !stillAllowed()) return false
 
       this.options.catalog.onActiveAccountChanged?.()
       this.logger.info('request', 'quota exhausted; switched to backup account', {
@@ -253,8 +301,8 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
       const accountId = 'id' in credential && typeof credential.id === 'string' ? credential.id : undefined
       const accountKey = accountCacheKey(credential)
       if (
-        autoSwitch &&
-        !hasEmitted.value &&
+        this.autoSwitchEnabled() &&
+        canRetryBeforeOutput(hasEmitted.value, signal) &&
         !triedAccountIds.has(accountId ?? '') &&
         this.options.catalog.isAccountQuotaExhausted?.(accountKey, resolved.modelId)
       ) {
@@ -301,19 +349,16 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
       }
 
       if (this.options.dumpRequestsTo) {
-        try {
-          const { appendFile } = await import('node:fs/promises')
-          await appendFile(this.options.dumpRequestsTo, `${JSON.stringify(envelope)}\n`, 'utf8')
-        } catch {
-          // Diagnostic dump is best-effort.
-        }
+        await this.writeDump(`${JSON.stringify(envelope)}\n`)
       }
 
       const body = JSON.stringify(envelope)
+      const attemptStartedAt = Date.now()
       let response: Response | undefined
       let lastTransportError: unknown
       for (const endpoint of this.options.endpoints) {
         try {
+          // Await here so an additional continuation cannot delay body consumption.
           response = await this.options.transport.request({
             url: `${endpoint}${PATH_STREAM}?alt=sse`,
             accessToken: credential.accessToken!,
@@ -338,17 +383,28 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
       if (!response.ok) {
         const status = response.status
         const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
-        const errorText = sanitizeProviderText(await readBoundedText(response, MAX_ERROR_BODY_BYTES, signal).catch(() => ''))
+        let errorText = ''
+        try {
+          errorText = sanitizeProviderText(await readBoundedText(response, MAX_ERROR_BODY_BYTES, signal))
+        } catch (error) {
+          // B1: an explicit cancellation wins over the provider's error class.
+          if (isGatewayError(error) && error.code === 'ABORTED') {
+            await cancelResponse(response)
+            throw toLlmError(error)
+          }
+          // Other body-read failures keep the lenient classification below.
+        }
+        // Keep cleanup and the following abort check in the same continuation.
         await cancelResponse(response)
 
-        if ((status === 401 || status === 403) && !authReplayed && !hasEmitted.value && !signal?.aborted) {
+        if ((status === 401 || status === 403) && !authReplayed && canRetryBeforeOutput(hasEmitted.value, signal)) {
           authReplayed = true
           this.logger.info('request', 'credential rejected; refreshing once', { status })
           continue
         }
         if (status === 429) {
           const until = Date.now() + (retryAfter ?? 60_000)
-          if (!hasEmitted.value && !signal?.aborted && (await tryFailover(accountId, accountKey, until))) {
+          if (canRetryBeforeOutput(hasEmitted.value, signal) && (await tryFailover(accountId, accountKey, until))) {
             authReplayed = false
             capacityAttempt = 0
             continue
@@ -365,8 +421,7 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
         if (
           status === 503 &&
           capacityAttempt < MAX_CAPACITY_RETRIES &&
-          !hasEmitted.value &&
-          !signal?.aborted &&
+          canRetryBeforeOutput(hasEmitted.value, signal) &&
           reportsModelCapacity(errorText)
         ) {
           capacityAttempt += 1
@@ -389,10 +444,13 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
       }
 
       try {
+        const transportBudget = this.options.transport.requestTimeoutMs
+        const deadlineAt = typeof transportBudget === 'number' ? attemptStartedAt + transportBudget : undefined
         yield* assembleStreamChunks({
           response,
           ...(signal !== undefined ? { signal } : {}),
           idleTimeoutMs: this.options.transport.idleTimeoutMs,
+          ...(deadlineAt !== undefined ? { deadlineAt } : {}),
           resolved,
           hasEmitted,
           startedAt,
@@ -400,15 +458,14 @@ export class AntigravityGatewayAdapter extends LlmAdapter {
         })
         return
       } catch (error) {
-        if (isGatewayError(error) && error.code === 'AUTH' && !authReplayed && !hasEmitted.value && !signal?.aborted) {
+        if (isGatewayError(error) && error.code === 'AUTH' && !authReplayed && canRetryBeforeOutput(hasEmitted.value, signal)) {
           authReplayed = true
           continue
         }
         if (
           isGatewayError(error) &&
           error.code === 'RATE_LIMIT' &&
-          !hasEmitted.value &&
-          !signal?.aborted &&
+          canRetryBeforeOutput(hasEmitted.value, signal) &&
           (await tryFailover(accountId, accountKey, Date.now() + (error.providerRetryAfterMs ?? 60_000)))
         ) {
           authReplayed = false

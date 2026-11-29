@@ -1,10 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { AuthManager, antigravityAuthStorePath } from '../lib/core/auth.js'
 import { CredentialStore } from '../lib/core/credentials.js'
+import { loginListener } from '../lib/core/login-listener.js'
 import { AgyTransport } from '../lib/core/transport/index.js'
 import { noopLogger } from '../lib/core/logger.js'
 
@@ -103,6 +105,318 @@ test('discoverAccountMetadata extracts projectId and tier across endpoint fallba
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('AuthManager waits for the listener to bind, then cancels and closes it', async (t) => {
+  for (const [key, value] of Object.entries({
+    ANTIGRAVITY_OAUTH_CLIENT_ID: 'synthetic-client-id',
+    ANTIGRAVITY_OAUTH_CLIENT_SECRET: 'synthetic-client-secret',
+  })) {
+    const original = process.env[key]
+    t.after(() => {
+      if (original === undefined) delete process.env[key]
+      else process.env[key] = original
+    })
+    process.env[key] = value
+  }
+
+  let finishBinding
+  const binding = new Promise((resolve) => { finishBinding = resolve })
+  let rejectCallback
+  const completed = new Promise((_resolve, reject) => { rejectCallback = reject })
+  const cancellation = new Error('synthetic listener cancellation')
+  const start = t.mock.method(loginListener, 'start', (_expected, { signal }) => {
+    signal.addEventListener('abort', () => rejectCallback(cancellation), { once: true })
+    return binding
+  })
+  const openUrl = t.mock.fn(() => true)
+  const plainFetch = t.mock.fn(() => assert.fail('Cancelling before a callback must not fetch tokens'))
+  const auth = new AuthManager({
+    store: { backend: 'credentials-service', async listAccounts() { return { accounts: [] } } },
+    transport: {},
+    openUrl,
+    plainFetch,
+  })
+
+  let loginSettled = false
+  const login = auth.login({ port: 0, timeoutMs: 10_000 })
+  void login.finally(() => { loginSettled = true }).catch(() => {})
+  assert.equal(start.mock.callCount(), 1)
+  const [, { port, timeoutMs, signal }] = start.mock.calls[0].arguments
+  assert.equal(port, 0)
+  assert.equal(timeoutMs, 10_000)
+  const bindingStatus = await auth.status()
+  assert.equal(loginSettled, false)
+  assert.equal(bindingStatus.loginPending, false)
+  assert.equal(bindingStatus.loginUrl, undefined)
+  assert.equal(openUrl.mock.callCount(), 0)
+
+  const close = t.mock.fn(() => assert.equal(signal.aborted, true))
+  finishBinding({ port: 43210, completed, close })
+  const handle = await login
+  const pending = await auth.status()
+  assert.equal(pending.loginPending, true)
+  assert.equal(pending.loginUrl, handle.url)
+  assert.equal(new URL(handle.url).searchParams.get('redirect_uri'), 'http://localhost:43210/oauth-callback')
+  assert.equal(openUrl.mock.callCount(), 1)
+  assert.deepEqual(openUrl.mock.calls[0].arguments, [handle.url])
+  assert.equal(signal.aborted, false)
+  assert.equal(close.mock.callCount(), 0)
+
+  assert.equal(auth.cancelLogin(), true)
+  assert.equal(signal.aborted, true)
+  assert.equal(close.mock.callCount(), 1)
+  await assert.rejects(handle.done, (error) => error === cancellation)
+  const cancelled = await auth.status()
+  assert.equal(cancelled.loginPending, false)
+  assert.equal(cancelled.loginUrl, undefined)
+  assert.equal(auth.cancelLogin(), false)
+  assert.equal(plainFetch.mock.callCount(), 0)
+})
+
+test('AuthManager handle cancellation preserves the active account and allows a successful retry', async (t) => {
+  const oauthEnv = {
+    ANTIGRAVITY_OAUTH_CLIENT_ID: 'synthetic-client-id',
+    ANTIGRAVITY_OAUTH_CLIENT_SECRET: 'synthetic-client-secret',
+  }
+  for (const [key, value] of Object.entries(oauthEnv)) {
+    const original = process.env[key]
+    t.after(() => {
+      if (original === undefined) delete process.env[key]
+      else process.env[key] = original
+    })
+    process.env[key] = value
+  }
+
+  const oldAccount = { id: 'old', email: 'old@example.test', refreshToken: 'synthetic-old-refresh' }
+  const accounts = [oldAccount]
+  let activeAccountId = oldAccount.id
+  const store = {
+    backend: 'credentials-service',
+    async listAccounts() { return { activeAccountId, accounts: [...accounts] } },
+    async addAccount(credential, { activate }) {
+      const account = { ...credential, id: 'new' }
+      accounts.push(account)
+      if (activate) activeAccountId = account.id
+      return account
+    },
+  }
+  let releaseExchange
+  const exchangeGate = new Promise((resolve) => { releaseExchange = resolve })
+  let plainFetchCalls = 0
+  const auth = new AuthManager({
+    store,
+    openUrl: () => true,
+    endpoints: [],
+    transport: {},
+    async plainFetch(url, { signal }) {
+      plainFetchCalls += 1
+      if (url === 'https://oauth2.googleapis.com/token') {
+        await exchangeGate
+        signal.throwIfAborted()
+        return Response.json({ access_token: 'synthetic-access', refresh_token: 'synthetic-new-refresh' })
+      }
+      assert.equal(url, 'https://www.googleapis.com/oauth2/v2/userinfo')
+      return Response.json({ email: 'new@example.test' })
+    },
+  })
+  t.after(() => {
+    auth.cancelLogin()
+    releaseExchange()
+  })
+
+  const before = await auth.status()
+  const first = await auth.login({ port: 0, timeoutMs: 10_000 })
+  const pending = await auth.status()
+  assert.equal(pending.loginPending, true)
+  assert.equal(pending.loginUrl, first.url)
+  assert.equal(pending.activeAccountId, oldAccount.id)
+
+  first.cancel()
+  await assert.rejects(first.done, { code: 'ABORTED' })
+  const cancelled = await auth.status()
+  assert.equal(cancelled.loginPending, false)
+  assert.equal(cancelled.loginUrl, undefined)
+  assert.equal(cancelled.activeAccountId, oldAccount.id)
+  assert.deepEqual(cancelled.accounts, before.accounts)
+  assert.equal(plainFetchCalls, 0)
+
+  // Reuse the same port to verify cancellation also released the callback listener.
+  const firstRedirect = new URL(new URL(first.url).searchParams.get('redirect_uri'))
+  const port = Number(firstRedirect.port)
+  assert.ok(port > 0)
+  const retry = await auth.login({ port, timeoutMs: 10_000 })
+  const retryPending = await auth.status()
+  assert.equal(retryPending.loginPending, true)
+  assert.equal(retryPending.loginUrl, retry.url)
+  assert.equal(retryPending.loginError, undefined)
+
+  const authorization = new URL(retry.url)
+  const redirect = new URL(authorization.searchParams.get('redirect_uri'))
+  const callback = new URL(`http://127.0.0.1:${port}`)
+  callback.pathname = redirect.pathname
+  callback.searchParams.set('code', 'synthetic-code')
+  callback.searchParams.set('state', authorization.searchParams.get('state'))
+  // Drain a direct loopback response before completing sign-in and closing the listener.
+  const statusCode = await new Promise((resolve, reject) => {
+    http.get(callback, { agent: false, signal: AbortSignal.timeout(10_000) }, (response) => {
+      response.on('error', reject)
+      response.on('end', () => resolve(response.statusCode))
+      response.resume()
+    }).on('error', reject)
+  })
+  assert.equal(statusCode, 200)
+  assert.equal((await auth.status()).loginPending, true)
+  releaseExchange()
+
+  const completed = await retry.done
+  assert.deepEqual(completed, { accountId: 'new', email: 'new@example.test' })
+  const after = await auth.status()
+  assert.equal(after.loginPending, false)
+  assert.equal(after.loginUrl, undefined)
+  assert.equal(after.loginError, undefined)
+  assert.equal(after.activeAccountId, completed.accountId)
+  assert.equal(after.accounts.length, 2)
+  assert.deepEqual(after.accounts.find(({ id }) => id === oldAccount.id), { ...before.accounts[0], active: false })
+  assert.equal(auth.cancelLogin(), false)
+})
+
+test('cancelling a real callback listener settles the login promise promptly', async () => {
+  const auth = new AuthManager({
+    store: { backend: 'credentials-service', async listAccounts() { return { accounts: [] } } },
+    transport: {},
+    openUrl: () => true,
+  })
+  const started = Date.now()
+  const pending = auth.login({ port: 0, timeoutMs: 20_000 })
+  assert.equal(auth.cancelLogin(), true)
+  await assert.rejects(pending, (error) => error.code === 'ABORTED')
+  assert.ok(Date.now() - started < 5_000, 'cancellation must not wait for the login timeout')
+})
+
+test('cancelling while the callback listener is still binding is effective', async (t) => {
+  let finishBinding
+  const binding = new Promise((resolve) => { finishBinding = resolve })
+  const close = t.mock.fn()
+  t.mock.method(loginListener, 'start', async (_expected, { signal }) => {
+    await binding
+    if (signal.aborted) {
+      const error = new Error('synthetic cancel')
+      error.code = 'ABORTED'
+      throw error
+    }
+    return { port: 43213, completed: new Promise(() => {}), close }
+  })
+  const auth = new AuthManager({
+    store: { backend: 'credentials-service', async listAccounts() { return { accounts: [] } } },
+    transport: {},
+    openUrl: () => true,
+  })
+  const pending = auth.login({ port: 0, timeoutMs: 10_000 })
+  assert.equal(auth.cancelLogin(), true, 'cancel must work before the listener resolves')
+  finishBinding()
+  await assert.rejects(pending, (error) => error.code === 'ABORTED')
+  const status = await auth.status()
+  assert.equal(status.loginPending, false)
+  assert.equal(status.loginUrl, undefined)
+  assert.equal(close.mock.callCount(), 0, 'a cancelled binding never exposes a listener')
+})
+
+test('a cancelled sign-in cannot persist after the callback wins the race', async (t) => {
+  let resolveCallback
+  const completed = new Promise((resolve) => { resolveCallback = resolve })
+  const close = t.mock.fn()
+  t.mock.method(loginListener, 'start', async () => ({ port: 43211, completed, close }))
+  let metadataEntered
+  const entered = new Promise((resolve) => { metadataEntered = resolve })
+  let releaseMetadata
+  const metadataGate = new Promise((resolve) => { releaseMetadata = resolve })
+  let added = 0
+  const store = {
+    backend: 'credentials-service',
+    async listAccounts() { return { accounts: [] } },
+    async addAccount() { added += 1; return { id: 'synthetic' } },
+  }
+  const auth = new AuthManager({
+    store,
+    openUrl: () => true,
+    endpoints: ['https://metadata.invalid'],
+    transport: {
+      async request() {
+        metadataEntered()
+        await metadataGate
+        return Response.json({ cloudaicompanionProject: 'synthetic-project' })
+      },
+    },
+    async plainFetch(url) {
+      if (String(url) === 'https://oauth2.googleapis.com/token') {
+        return Response.json({ access_token: 'synthetic-access', refresh_token: 'synthetic-refresh', expires_in: 3600 })
+      }
+      return Response.json({ email: 'synthetic@example.test' })
+    },
+  })
+  const handle = await auth.login({ port: 0, timeoutMs: 10_000 })
+  resolveCallback({ code: 'synthetic-code', verifier: 'synthetic-verifier' })
+  // Cancel while the flow is past the token exchange but before it commits.
+  await entered
+  assert.equal(auth.cancelLogin(), true)
+  releaseMetadata()
+  await assert.rejects(handle.done, (error) => error.code === 'ABORTED')
+  assert.equal(added, 0, 'a cancelled sign-in must not store credentials')
+  const status = await auth.status()
+  assert.equal(status.loginPending, false)
+  assert.equal(status.loginUrl, undefined)
+})
+
+test('once the credential write starts, cancellation is refused and the sign-in completes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agw-auth-store-race-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  let resolveCallback
+  const completed = new Promise((resolve) => { resolveCallback = resolve })
+  t.mock.method(loginListener, 'start', async () => ({ port: 43212, completed, close: () => {} }))
+  const file = path.join(dir, 'credential.json')
+  let releaseRead
+  const readGate = new Promise((resolve) => { releaseRead = resolve })
+  let readEntered
+  const entered = new Promise((resolve) => { readEntered = resolve })
+  const records = new Map()
+  const service = {
+    async readRecord(key) {
+      readEntered()
+      await readGate
+      return records.get(key)
+    },
+    async modifyRecord(key, mutate) {
+      const next = await mutate(records.get(key))
+      if (next !== undefined) records.set(key, next)
+      return records.get(key)
+    },
+    async deleteRecord(key) { records.delete(key) },
+  }
+  const store = new CredentialStore({ getService: () => service, file, logger: noopLogger })
+  const auth = new AuthManager({
+    store,
+    openUrl: () => true,
+    endpoints: ['https://metadata.invalid'],
+    transport: { async request() { return Response.json({ cloudaicompanionProject: 'synthetic-project' }) } },
+    async plainFetch(url) {
+      if (String(url) === 'https://oauth2.googleapis.com/token') {
+        return Response.json({ access_token: 'synthetic-access', refresh_token: 'synthetic-refresh', expires_in: 3600 })
+      }
+      return Response.json({ email: 'synthetic@example.test' })
+    },
+  })
+  const handle = await auth.login({ port: 0, timeoutMs: 10_000 })
+  resolveCallback({ code: 'synthetic-code', verifier: 'synthetic-verifier' })
+  // The flow reaches the store write and blocks inside its read.
+  await entered
+  assert.equal(auth.cancelLogin(), false, 'a started commit must not be reported as cancelled')
+  releaseRead()
+  const done = await handle.done
+  assert.match(done.accountId, /^acct:[0-9a-f]{12}$/)
+  assert.equal(records.size, 1, 'the account is committed')
+  assert.equal(fs.existsSync(file), true, 'the mirror is written')
+  assert.equal((await auth.status()).loginPending, false)
 })
 
 test('getCredential decouples caller abort signals from shared single-flight token refresh', async () => {

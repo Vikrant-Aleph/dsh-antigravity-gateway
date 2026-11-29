@@ -20,11 +20,11 @@ import type { AccountSummary } from '../shared/rpc-contracts.js'
 import type { GatewayLogger } from './logger.js'
 import { noopLogger } from './logger.js'
 import { CredentialStore, type GatewayAccountRecord, type GatewayCredential } from './credentials.js'
+import { loginListener } from './login-listener.js'
 import {
   buildAuthorizationUrl,
   exchangeCode,
   refreshAccessToken,
-  startCallbackServer,
   type CallbackServer,
 } from './oauth.js'
 import { AgyTransport, cancelResponse, readBoundedText, type FetchLike } from './transport/index.js'
@@ -61,6 +61,18 @@ export interface LoginHandle {
   cancel(): void
 }
 
+interface LoginSession {
+  server: CallbackServer
+  controller: AbortController
+  /** Set once the first irreversible credential write starts; cancellation is refused after it. */
+  committing?: boolean
+}
+
+function cancelLoginSession({ server, controller }: LoginSession): void {
+  controller.abort()
+  server.close()
+}
+
 function toAccountSummary(record: GatewayAccountRecord, activeAccountId: string | undefined): AccountSummary {
   return {
     id: record.id,
@@ -81,7 +93,8 @@ export class AuthManager {
   private readonly refreshInFlightByAccount = new Map<string, Promise<GatewayAccountRecord>>()
   private globalAuthGeneration = 0
   private readonly accountGenerations = new Map<string, number>()
-  private pendingLogin: { server: CallbackServer; controller: AbortController; done: Promise<{ email?: string; projectId?: string; accountId?: string }> } | undefined
+  private pendingBinding: { controller: AbortController } | undefined
+  private pendingLogin: LoginSession | undefined
   private pendingUrl: string | undefined
   private lastLoginError: string | undefined
   private readonly cachedTiers = new Map<string, AccountTierInfo>()
@@ -211,85 +224,131 @@ export class AuthManager {
 
   /** Start the interactive OAuth flow; adds/updates and activates the signed-in account. */
   async login(options: { port: number; timeoutMs: number }): Promise<LoginHandle> {
-    if (this.pendingLogin) {
+    if (this.pendingLogin || this.pendingBinding) {
       throw new GatewayError('A sign-in is already in progress; cancel it first', 'INVALID_REQUEST')
     }
     const start = buildAuthorizationUrl(options.port)
     const controller = new AbortController()
-    const server = await startCallbackServer(
-      { state: start.state, verifier: start.verifier },
-      { port: options.port, timeoutMs: options.timeoutMs, signal: controller.signal },
-    )
+    // Reserve the slot before binding so cancelling during the bind still works.
+    const binding = { controller }
+    this.pendingBinding = binding
+    let server
+    try {
+      server = await loginListener.start(
+        { state: start.state, verifier: start.verifier },
+        { port: options.port, timeoutMs: options.timeoutMs, signal: controller.signal },
+      )
+    } catch (error) {
+      if (this.pendingBinding === binding) this.pendingBinding = undefined
+      throw error
+    }
+    if (this.pendingBinding !== binding || controller.signal.aborted) {
+      server.close()
+      if (this.pendingBinding === binding) this.pendingBinding = undefined
+      throw new GatewayError('The Antigravity sign-in was cancelled', 'ABORTED')
+    }
+    this.pendingBinding = undefined
     const redirectUri = `http://localhost:${server.port}/oauth-callback`
     const authorizationUrl = new URL(start.url)
     authorizationUrl.searchParams.set('redirect_uri', redirectUri)
     const finalUrl = authorizationUrl.toString()
     this.pendingUrl = finalUrl
     this.lastLoginError = undefined
-    const done = (async () => {
-      try {
-        const callback = await server.completed
-        const tokens = await exchangeCode(this.plainFetch, {
-          code: callback.code,
-          verifier: callback.verifier,
-          redirectUri,
-          signal: controller.signal,
-        })
-        if (!tokens.refreshToken) {
-          throw new GatewayError('Google did not return a refresh token; sign in again with consent', 'AUTH')
-        }
-        const meta = await this.discoverAccountMetadata(tokens.accessToken, controller.signal)
-        const projectId = meta.projectId
-        const email = (await this.fetchEmail(tokens.accessToken, controller.signal)) ?? tokens.email
-        const credential: GatewayCredential = {
-          refreshToken: tokens.refreshToken,
-          accessToken: tokens.accessToken,
-          expiresAt: tokens.expiresAt,
-          ...(projectId ? { projectId } : {}),
-          ...(email ? { email } : {}),
-        }
-        const saved = await this.store.addAccount(credential, { activate: true })
-        this.invalidateAccountRefresh(saved.id)
-        if (meta.tier !== undefined) {
-          this.cachedTiers.set(saved.id, meta.tier)
-        }
-        this.logger.info('auth', 'sign-in complete', {
-          accountId: saved.id,
-          projectId: projectId || '(none)',
-          email: email ? 'present' : 'unknown',
-        })
-        return {
-          accountId: saved.id,
-          ...(email ? { email } : {}),
-          ...(projectId ? { projectId } : {}),
-        }
-      } catch (error) {
-        this.lastLoginError = error instanceof Error ? error.message : String(error)
-        throw error
-      } finally {
-        server.close()
-        this.pendingLogin = undefined
-        this.pendingUrl = undefined
-      }
-    })()
+    const session: LoginSession = { server, controller }
+    // Own the pending slot before the flow can settle, so a concurrent cancel
+    // or a second login cannot be mistaken for this session.
+    this.pendingLogin = session
+    const done = this.completeLogin(session, redirectUri)
     done.catch(() => {})
-    this.pendingLogin = { server, controller, done }
     this.openUrl(finalUrl)
     this.logger.info('auth', 'sign-in started', { port: server.port })
     return {
       url: finalUrl,
       done,
       cancel: () => {
-        controller.abort()
-        server.close()
+        // Once the credential write has started the sign-in is no longer cancellable.
+        if (!session.committing) cancelLoginSession(session)
       },
     }
   }
 
+  private async completeLogin(session: LoginSession, redirectUri: string): LoginHandle['done'] {
+    const { server, controller } = session
+    try {
+      const callback = await server.completed
+      const tokens = await exchangeCode(this.plainFetch, {
+        code: callback.code,
+        verifier: callback.verifier,
+        redirectUri,
+        signal: controller.signal,
+      })
+      if (!tokens.refreshToken) {
+        throw new GatewayError('Google did not return a refresh token; sign in again with consent', 'AUTH')
+      }
+      const meta = await this.discoverAccountMetadata(tokens.accessToken, controller.signal)
+      const projectId = meta.projectId
+      const email = (await this.fetchEmail(tokens.accessToken, controller.signal)) ?? tokens.email
+      const credential: GatewayCredential = {
+        refreshToken: tokens.refreshToken,
+        accessToken: tokens.accessToken,
+        expiresAt: tokens.expiresAt,
+        ...(projectId ? { projectId } : {}),
+        ...(email ? { email } : {}),
+      }
+      // Cancelled or superseded sessions must not persist a new account.
+      if (this.pendingLogin !== session || controller.signal.aborted) {
+        throw new GatewayError('The Antigravity sign-in was cancelled', 'ABORTED')
+      }
+      // Past this point the credential is being committed; cancellation can no
+      // longer be honored, so it must not be reported as cancelled either.
+      session.committing = true
+      const saved = await this.store.addAccount(credential, {
+        activate: true,
+        commitGuard: () => session.committing === true && this.pendingLogin === session,
+      })
+      this.invalidateAccountRefresh(saved.id)
+      if (meta.tier !== undefined) {
+        this.cachedTiers.set(saved.id, meta.tier)
+      }
+      this.logger.info('auth', 'sign-in complete', {
+        accountId: saved.id,
+        projectId: projectId || '(none)',
+        email: email ? 'present' : 'unknown',
+      })
+      return {
+        accountId: saved.id,
+        ...(email ? { email } : {}),
+        ...(projectId ? { projectId } : {}),
+      }
+    } catch (error) {
+      if (this.pendingLogin === session) {
+        this.lastLoginError = error instanceof Error ? error.message : String(error)
+      }
+      throw error
+    } finally {
+      server.close()
+      if (this.pendingLogin === session) {
+        this.pendingLogin = undefined
+        this.pendingUrl = undefined
+      }
+    }
+  }
+
   cancelLogin(): boolean {
+    if (this.pendingBinding) {
+      this.pendingBinding.controller.abort()
+      this.pendingBinding = undefined
+      this.pendingUrl = undefined
+      this.logger.info('auth', 'sign-in cancelled')
+      return true
+    }
     if (!this.pendingLogin) return false
-    this.pendingLogin.controller.abort()
-    this.pendingLogin.server.close()
+    if (this.pendingLogin.committing) {
+      // The credential write has started; report the real outcome instead of a cancel.
+      this.logger.info('auth', 'sign-in is committing; cancellation is no longer possible')
+      return false
+    }
+    cancelLoginSession(this.pendingLogin)
     this.pendingLogin = undefined
     this.pendingUrl = undefined
     this.logger.info('auth', 'sign-in cancelled')
@@ -338,8 +397,8 @@ export class AuthManager {
     return toAccountSummary(target, target.id)
   }
 
-  async switchAccountIfCurrent(expectedAccountId: string, nextAccountId: string): Promise<boolean> {
-    const switched = await this.store.switchAccountIfCurrent(expectedAccountId, nextAccountId)
+  async switchAccountIfCurrent(expectedAccountId: string, nextAccountId: string, guard?: () => boolean): Promise<boolean> {
+    const switched = await this.store.switchAccountIfCurrent(expectedAccountId, nextAccountId, guard)
     if (switched) {
       this.logger.info('auth', 'auto-switched active account', {
         fromAccountId: expectedAccountId,
@@ -468,12 +527,14 @@ export class AuthManager {
 
   private async fetchEmail(accessToken: string, signal?: AbortSignal): Promise<string | undefined> {
     try {
+      const bounded = signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)
       const response = await this.plainFetch(GOOGLE_USERINFO_ENDPOINT, {
         headers: { Authorization: `Bearer ${accessToken}` },
-        ...(signal ? { signal } : {}),
+        signal: bounded,
       })
       if (!response.ok) return undefined
-      const value = (await response.json()) as Record<string, unknown>
+      const text = await readBoundedText(response, 64 * 1024, bounded)
+      const value = JSON.parse(text) as Record<string, unknown>
       return typeof value.email === 'string' ? value.email : undefined
     } catch {
       return undefined

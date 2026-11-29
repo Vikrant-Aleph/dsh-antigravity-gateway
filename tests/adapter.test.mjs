@@ -237,6 +237,36 @@ test('401 triggers one credential refresh and replay', async () => {
   }
 })
 
+test('transport fallback sends the same selected model, effort, and payload', async () => {
+  const endpoints = ['https://primary.invalid', 'https://fallback.invalid']
+  const requests = []
+  const transport = new AgyTransport({
+    useSystemProxy: false,
+    async fetchImpl(url, init) {
+      requests.push({ url, body: init.body, authorization: init.headers.Authorization })
+      if (new URL(url).origin === endpoints[0]) throw new Error('fixture connection error')
+      return new Response(sseBody(TEXT_EVENTS), { headers: SSE_HEADERS })
+    },
+  })
+  const adapter = new AntigravityGatewayAdapter({
+    providers: ['antigravity-gateway'],
+    auth: { async getCredential() { return { id: 'fixture-account', accessToken: 'fixture-access' } } },
+    catalog: {},
+    transport,
+    endpoints,
+  })
+  try {
+    const chunks = await collect(adapter.stream(userRequest('claude-opus-4-6-thinking', { reasoningEffort: 'low' })))
+    assert.deepEqual(requests.map(({ url }) => new URL(url).origin), endpoints)
+    assert.equal(requests[0].body, requests[1].body)
+    assert.deepEqual(requests.map(({ authorization }) => authorization), ['Bearer fixture-access', 'Bearer fixture-access'])
+    const envelope = JSON.parse(requests[1].body)
+    assert.equal(envelope.model, 'claude-opus-4-6-thinking')
+    assert.equal(envelope.request.generationConfig.thinkingConfig.thinkingBudget, 8192)
+    assert.deepEqual(chunks.filter((chunk) => chunk.type === 'finish').map((chunk) => chunk.reason.kind), ['stop'])
+  } finally { await transport.close() }
+})
+
 test('429 becomes RATE_LIMIT with provider retry-after', async () => {
   const handler = (record, res) => {
     if (record.url.startsWith('/v1internal:streamGenerateContent')) {
@@ -677,7 +707,7 @@ test('mid-stream abort exits immediately, post-emit stream error does not retry,
     }
   }
 
-  // 2. Error thrown AFTER partial block emission must NOT retry even on AUTH error.
+  // 2. Malformed SSE JSON after partial output surfaces MALFORMED_RESPONSE without retrying.
   {
     let streamRequests = 0
     const handler = (record, res) => {
@@ -697,6 +727,354 @@ test('mid-stream abort exits immediately, post-emit stream error does not retry,
     } finally {
       await cleanup()
     }
+  }
+})
+
+test('in-stream quota error rotates accounts only before text output', async (t) => {
+  const quotaEvent = { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: '5h quota exhausted' } }
+  const primary = { id: 'primary', accessToken: 'fixture-primary' }
+  const backup = { id: 'backup', accessToken: 'fixture-backup' }
+  const accounts = [primary, backup]
+  const endpoints = ['https://quota-fixture.invalid']
+
+  for (const afterText of [false, true]) {
+    const name = afterText ? 'ends once without rotating after text output' : 'rotates before text output and completes on backup'
+    await t.test(name, async () => {
+      let activeAccount = primary
+      const requests = []
+      const switchAttempts = []
+      const auth = {
+        async getCredential() { return activeAccount },
+        async listAccounts() { return accounts },
+        async status() { return { activeAccountId: activeAccount.id } },
+        async switchAccountIfCurrent(from, to) {
+          switchAttempts.push([from, to])
+          const next = accounts.find((account) => account.id === to)
+          if (activeAccount.id !== from || !next) return false
+          activeAccount = next
+          return true
+        },
+      }
+      const transport = {
+        idleTimeoutMs: 5000,
+        async request({ accessToken }) {
+          requests.push(accessToken)
+          const primaryEvents = afterText ? [TEXT_EVENTS[0], quotaEvent] : [quotaEvent]
+          const events = accessToken === primary.accessToken ? primaryEvents : TEXT_EVENTS
+          return new Response(sseBody(events), { headers: SSE_HEADERS })
+        },
+      }
+      const adapter = new AntigravityGatewayAdapter({
+        providers: ['antigravity-gateway'],
+        auth,
+        catalog: new ModelCatalog(auth, transport, { endpoints }),
+        transport,
+        endpoints,
+        autoSwitchAccount: true,
+      })
+
+      const chunks = await collect(adapter.stream(userRequest('claude-opus-4-6-thinking')))
+      assert.deepEqual(requests, afterText ? [primary.accessToken] : [primary.accessToken, backup.accessToken])
+      assert.deepEqual(switchAttempts, afterText ? [] : [[primary.id, backup.id]])
+      assert.equal((await auth.status()).activeAccountId, afterText ? primary.id : backup.id)
+      const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text)
+      assert.deepEqual(text, afterText ? ['Hello'] : ['Hello', ' from Opus 4.6'])
+      const finishKinds = chunks.filter((chunk) => chunk.type === 'finish').map((chunk) => chunk.reason.kind)
+      assert.deepEqual(finishKinds, [afterText ? 'error' : 'stop'])
+      const terminal = chunks.at(-1)
+      assert.equal(terminal.type, 'finish')
+      if (afterText) {
+        assert.deepEqual(terminal.reason.failure, {
+          message: quotaEvent.error.message,
+          code: 'HTTP_429',
+          status: 429,
+        })
+      }
+    })
+  }
+})
+
+test('failover respects a manual account switch and a preference turned off mid-stream', async () => {
+  const quota = new Response(JSON.stringify({ error: { message: 'quota', status: 429 } }), { status: 429 })
+  const accounts = [{ id: 'a' }, { id: 'b' }]
+
+  // 1. CAS rejected and the active account changed underneath: never force-switch.
+  {
+    const switchCalls = []
+    let requests = 0
+    const adapter = new AntigravityGatewayAdapter({
+      providers: ['antigravity-gateway'],
+      endpoints: ['https://fixture.invalid'],
+      autoSwitchAccount: true,
+      auth: {
+        async getCredential() { return { id: 'a', accessToken: 'fixture-a' } },
+        async listAccounts() { return accounts },
+        async status() { return { activeAccountId: 'a' } },
+        async switchAccountIfCurrent() { return false },
+        async switchAccount(id) { switchCalls.push(id) },
+      },
+      transport: { async request() { requests += 1; return quota } },
+      catalog: {
+        markAccountQuotaExhausted() {},
+        isAccountQuotaExhausted() { return false },
+        selectBestAccountForModel() { return { id: 'b' } },
+      },
+    })
+    await assert.rejects(collect(adapter.stream(userRequest('claude-opus-4-6-thinking'))), (error) => error.code === 'RATE_LIMIT')
+    assert.deepEqual(switchCalls, [], 'CAS rejection must not fall back to an unconditional switch')
+    assert.equal(requests, 1)
+  }
+
+  // 2. The preference is read when failover is decided, not when the stream starts.
+  {
+    let enabled = true
+    const switchCalls = []
+    const adapter = new AntigravityGatewayAdapter({
+      providers: ['antigravity-gateway'],
+      endpoints: ['https://fixture.invalid'],
+      getAutoSwitchAccount: () => enabled,
+      auth: {
+        async getCredential() { return { id: 'a', accessToken: 'fixture-a' } },
+        async listAccounts() { return accounts },
+        async status() { return { activeAccountId: 'a' } },
+        async switchAccountIfCurrent(from, to) { switchCalls.push([from, to]); return true },
+      },
+      transport: {
+        async request() {
+          enabled = false
+          return quota
+        },
+      },
+      catalog: {
+        markAccountQuotaExhausted() {},
+        isAccountQuotaExhausted() { return false },
+        selectBestAccountForModel() { return { id: 'b' } },
+      },
+    })
+    await assert.rejects(collect(adapter.stream(userRequest('claude-opus-4-6-thinking'))), (error) => error.code === 'RATE_LIMIT')
+    assert.deepEqual(switchCalls, [], 'turning auto-switch off mid-stream stops rotation')
+  }
+})
+
+test('disabling auto-switch during the account lookup still stops the rotation', async () => {
+  const quota = new Response(JSON.stringify({ error: { message: 'quota', status: 429 } }), { status: 429 })
+  const accounts = [{ id: 'a' }, { id: 'b' }]
+  let enabled = true
+  let releaseList
+  const listGate = new Promise((resolve) => { releaseList = resolve })
+  let listEntered
+  const entered = new Promise((resolve) => { listEntered = resolve })
+  const switchCalls = []
+  const adapter = new AntigravityGatewayAdapter({
+    providers: ['antigravity-gateway'],
+    endpoints: ['https://fixture.invalid'],
+    getAutoSwitchAccount: () => enabled,
+    auth: {
+      async getCredential() { return { id: 'a', accessToken: 'fixture-a' } },
+      async listAccounts() {
+        listEntered()
+        await listGate
+        return accounts
+      },
+      async status() { return { activeAccountId: 'a' } },
+      async switchAccountIfCurrent(from, to) { switchCalls.push([from, to]); return true },
+    },
+    transport: { async request() { return quota } },
+    catalog: {
+      markAccountQuotaExhausted() {},
+      isAccountQuotaExhausted() { return false },
+      selectBestAccountForModel() { return { id: 'b' } },
+    },
+  })
+  const pending = collect(adapter.stream(userRequest('claude-opus-4-6-thinking')))
+  await entered
+  enabled = false
+  releaseList()
+  await assert.rejects(pending, (error) => error.code === 'RATE_LIMIT')
+  assert.deepEqual(switchCalls, [], 'the preference is re-checked after the lookup awaits')
+})
+
+test('disabling auto-switch while the CAS write is pending stops the rotation', async () => {
+  const quota = new Response(JSON.stringify({ error: { message: 'quota', status: 429 } }), { status: 429 })
+  const accounts = [{ id: 'a' }, { id: 'b' }]
+  let enabled = true
+  const switchCalls = []
+  let requests = 0
+  let releaseCas
+  const casGate = new Promise((resolve) => { releaseCas = resolve })
+  let casEntered
+  const entered = new Promise((resolve) => { casEntered = resolve })
+  const adapter = new AntigravityGatewayAdapter({
+    providers: ['antigravity-gateway'],
+    endpoints: ['https://fixture.invalid'],
+    getAutoSwitchAccount: () => enabled,
+    auth: {
+      async getCredential() { return { id: 'a', accessToken: 'fixture-a' } },
+      async listAccounts() { return accounts },
+      async status() { return { activeAccountId: 'a' } },
+      // Mirrors the real store: the guard is evaluated inside the write lock.
+      async switchAccountIfCurrent(from, to, guard) {
+        casEntered()
+        await casGate
+        if (guard && !guard()) return false
+        switchCalls.push([from, to])
+        return true
+      },
+    },
+    transport: { async request() { requests += 1; return quota } },
+    catalog: {
+      markAccountQuotaExhausted() {},
+      isAccountQuotaExhausted() { return false },
+      selectBestAccountForModel() { return { id: 'b' } },
+    },
+  })
+  const pending = collect(adapter.stream(userRequest('claude-opus-4-6-thinking')))
+  await entered
+  enabled = false
+  releaseCas()
+  await assert.rejects(pending, (error) => error.code === 'RATE_LIMIT')
+  assert.deepEqual(switchCalls, [], 'the guard is re-checked after the CAS lock wait')
+  assert.equal(requests, 1, 'no second request is sent')
+})
+
+test('disabling auto-switch during the post-CAS status read stops the replay', async () => {
+  const quota = new Response(JSON.stringify({ error: { message: 'quota', status: 429 } }), { status: 429 })
+  const accounts = [{ id: 'a' }, { id: 'b' }]
+  let enabled = true
+  let requests = 0
+  let releaseStatus
+  const statusGate = new Promise((resolve) => { releaseStatus = resolve })
+  let statusEntered
+  const entered = new Promise((resolve) => { statusEntered = resolve })
+  let statusCalls = 0
+  const adapter = new AntigravityGatewayAdapter({
+    providers: ['antigravity-gateway'],
+    endpoints: ['https://fixture.invalid'],
+    getAutoSwitchAccount: () => enabled,
+    auth: {
+      async getCredential() { return { id: 'a', accessToken: 'fixture-a' } },
+      async listAccounts() { return accounts },
+      async status() {
+        statusCalls += 1
+        if (statusCalls === 2) {
+          // The second status read happens after a rejected CAS.
+          statusEntered()
+          await statusGate
+          return { activeAccountId: 'b' }
+        }
+        return { activeAccountId: 'a' }
+      },
+      async switchAccountIfCurrent() { return false },
+    },
+    transport: { async request() { requests += 1; return quota } },
+    catalog: {
+      markAccountQuotaExhausted() {},
+      isAccountQuotaExhausted() { return false },
+      selectBestAccountForModel() { return { id: 'b' } },
+    },
+  })
+  const pending = collect(adapter.stream(userRequest('claude-opus-4-6-thinking')))
+  await entered
+  enabled = false
+  releaseStatus()
+  await assert.rejects(pending, (error) => error.code === 'RATE_LIMIT')
+  assert.equal(requests, 1, 'the manual switch must not be replayed after auto-switch is off')
+})
+
+test('the total request budget truncates a long stream but keeps the delivered text', async () => {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(TEXT_EVENTS[0])}\n\n`))
+      // Never close: the upstream keeps the answer open without sending bytes.
+    },
+  })
+  const transport = {
+    requestTimeoutMs: 40,
+    idleTimeoutMs: 5000,
+    async request() { return new Response(stream, { headers: SSE_HEADERS }) },
+  }
+  const adapter = new AntigravityGatewayAdapter({
+    providers: ['antigravity-gateway'],
+    endpoints: ['https://fixture.invalid'],
+    auth: { async getCredential() { return { id: 'fixture', accessToken: 'fixture' } } },
+    catalog: {},
+    transport,
+  })
+  const chunks = await collect(adapter.stream(userRequest('claude-opus-4-6-thinking')))
+  assert.deepEqual(chunks.map((chunk) => chunk.type), ['block-start', 'text-delta', 'block-end', 'finish'])
+  assert.equal(chunks[1].text, 'Hello')
+  assert.equal(chunks.at(-1).reason.kind, 'max-tokens')
+})
+
+test('the total request budget without any output surfaces TIMEOUT', async () => {
+  const stream = new ReadableStream({ pull() { return new Promise(() => {}) } })
+  const transport = {
+    requestTimeoutMs: 30,
+    idleTimeoutMs: 5000,
+    async request() { return new Response(stream, { headers: SSE_HEADERS }) },
+  }
+  const adapter = new AntigravityGatewayAdapter({
+    providers: ['antigravity-gateway'],
+    endpoints: ['https://fixture.invalid'],
+    auth: { async getCredential() { return { id: 'fixture', accessToken: 'fixture' } } },
+    catalog: {},
+    transport,
+  })
+  await assert.rejects(collect(adapter.stream(userRequest('claude-opus-4-6-thinking'))), (error) => error.code === 'TIMEOUT')
+})
+
+test('the diagnostic request dump is size-capped and owner-only', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agb-dump-cap-'))
+  const dump = path.join(dir, 'requests.jsonl')
+  try {
+    const transport = {
+      requestTimeoutMs: 5000,
+      idleTimeoutMs: 5000,
+      async request() { return new Response(sseBody(TEXT_EVENTS), { headers: SSE_HEADERS }) },
+    }
+    const makeAdapter = (dumpMaxBytes) => new AntigravityGatewayAdapter({
+      providers: ['antigravity-gateway'],
+      endpoints: ['https://fixture.invalid'],
+      auth: { async getCredential() { return { id: 'fixture', accessToken: 'fixture' } } },
+      catalog: {},
+      transport,
+      dumpRequestsTo: dump,
+      dumpMaxBytes,
+    })
+
+    // 1. A single envelope larger than the cap is not written at all.
+    const tiny = makeAdapter(64)
+    await collect(tiny.stream(userRequest('claude-opus-4-6-thinking')))
+    assert.equal(fs.existsSync(dump), false, 'an oversized first entry must not create the file')
+
+    // 2. With room for roughly one entry the cap holds and never grows over it.
+    const capped = makeAdapter(1200)
+    await collect(capped.stream(userRequest('claude-opus-4-6-thinking')))
+    await collect(capped.stream(userRequest('claude-opus-4-6-thinking')))
+    const info = fs.statSync(dump)
+    assert.ok(info.size <= 1200, `dump must stay under the cap, got ${info.size}`)
+    const lines = fs.readFileSync(dump, 'utf8').trim().split('\n')
+    assert.equal(lines.length, 1, 'the dump stops at its byte cap')
+    if (process.platform !== 'win32') assert.equal(info.mode & 0o777, 0o600)
+
+    // 3. Concurrent streams share the same cap: the check and append are serialized.
+    const concurrentDump = path.join(dir, 'concurrent.jsonl')
+    const concurrent = new AntigravityGatewayAdapter({
+      providers: ['antigravity-gateway'],
+      endpoints: ['https://fixture.invalid'],
+      auth: { async getCredential() { return { id: 'fixture', accessToken: 'fixture' } } },
+      catalog: {},
+      transport,
+      dumpRequestsTo: concurrentDump,
+      dumpMaxBytes: 1200,
+    })
+    await Promise.all([
+      collect(concurrent.stream(userRequest('claude-opus-4-6-thinking'))),
+      collect(concurrent.stream(userRequest('claude-opus-4-6-thinking'))),
+    ])
+    assert.ok(fs.statSync(concurrentDump).size <= 1200, 'concurrent writes must stay under the cap')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -802,6 +1180,50 @@ test('auto-failover switches account on 429 / pre-flight exhaustion / in-stream 
       )
       const allReqs = server.requests.slice(beforeAll).filter((r) => r.url.startsWith('/v1internal:streamGenerateContent'))
       assert.equal(allReqs.length, 3)
+
+      // 5. Dynamic getAutoSwitchAccount getter disables failover immediately when toggled off.
+      let dynamicAutoSwitch = false
+      const dynamicAdapter = new AntigravityGatewayAdapter({
+        providers: ['antigravity-gateway'],
+        auth,
+        catalog,
+        transport,
+        endpoints: [server.url],
+        logger: noopLogger,
+        autoSwitchAccount: true,
+        getAutoSwitchAccount: () => dynamicAutoSwitch,
+      })
+      catalog.clearAccountQuotaExhausted(accountCacheKey(accA), 'claude-opus-4-6-thinking')
+      catalog.clearAccountQuotaExhausted(accountCacheKey(accB), 'claude-opus-4-6-thinking')
+      catalog.clearAccountQuotaExhausted(accountCacheKey(accC), 'claude-opus-4-6-thinking')
+      await auth.switchAccount(accA.id)
+      mode = '429-on-a'
+      const beforeDisabled = server.requests.length
+      await assert.rejects(
+        collect(dynamicAdapter.stream(userRequest('claude-opus-4-6-thinking'))),
+        (err) => err.code === 'RATE_LIMIT',
+      )
+      const disabledReqs = server.requests.slice(beforeDisabled).filter((r) => r.url.startsWith('/v1internal:streamGenerateContent'))
+      assert.equal(disabledReqs.length, 1, 'should not fail over when getAutoSwitchAccount() returns false')
+      assert.equal((await auth.status()).activeAccountId, accA.id)
+
+      // 6. Omitting both autoSwitchAccount and getAutoSwitchAccount defaults failover to disabled (false).
+      const defaultAdapter = new AntigravityGatewayAdapter({
+        providers: ['antigravity-gateway'],
+        auth,
+        catalog,
+        transport,
+        endpoints: [server.url],
+        logger: noopLogger,
+      })
+      const beforeDefault = server.requests.length
+      await assert.rejects(
+        collect(defaultAdapter.stream(userRequest('claude-opus-4-6-thinking'))),
+        (err) => err.code === 'RATE_LIMIT',
+      )
+      const defaultReqs = server.requests.slice(beforeDefault).filter((r) => r.url.startsWith('/v1internal:streamGenerateContent'))
+      assert.equal(defaultReqs.length, 1, 'omitting autoSwitchAccount/getAutoSwitchAccount must default to disabled (false)')
+      assert.equal((await auth.status()).activeAccountId, accA.id)
     } finally {
       await server.close()
       await transport.close()

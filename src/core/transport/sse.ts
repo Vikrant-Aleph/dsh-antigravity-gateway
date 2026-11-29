@@ -68,12 +68,14 @@ export interface SseEvent {
  */
 export async function* iterateSse(
   response: Response,
-  options: { signal?: AbortSignal; idleTimeoutMs?: number; maxBytes?: number },
+  options: { signal?: AbortSignal; idleTimeoutMs?: number; maxBytes?: number; deadlineAt?: number },
 ): AsyncGenerator<SseEvent> {
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024
   const reader = response.body?.getReader()
   if (!reader) return
+  const remainingBudget = (): number | undefined =>
+    options.deadlineAt === undefined ? undefined : options.deadlineAt - Date.now()
   const decoder = new TextDecoder('utf8')
   let buffer = ''
   let totalBytes = 0
@@ -92,13 +94,26 @@ export async function* iterateSse(
         throw new GatewayError('The Antigravity stream was cancelled', 'ABORTED')
       }
       let result: { done: boolean; value?: Uint8Array }
+      const budget = remainingBudget()
+      if (budget !== undefined && budget <= 0) {
+        throw new GatewayError('The Antigravity stream exceeded the total time budget', 'TIMEOUT', { detail: 'total-budget' })
+      }
+      const effective = budget === undefined ? idleTimeoutMs : Math.min(idleTimeoutMs, Math.max(0, budget))
       try {
-        result = await withIdleTimeout(reader.read(), idleTimeoutMs, options.signal)
+        result = await withIdleTimeout(
+          reader.read(),
+          effective,
+          options.signal,
+          budget !== undefined && effective === Math.max(0, budget) ? 'total' : 'idle',
+        )
       } catch (error) {
         if (options.signal?.aborted || (error instanceof GatewayError && error.code === 'ABORTED')) {
           throw new GatewayError('The Antigravity stream was cancelled', 'ABORTED', { cause: error })
         }
-        throw new GatewayError('The Antigravity stream stalled past the idle timeout', 'TIMEOUT', { cause: error })
+        if (error instanceof GatewayError && error.code === 'TIMEOUT') throw error
+        const detail = error instanceof Error ? error.message : String(error)
+        // Reader faults are transport faults; only the typed timer above is a stall.
+        throw new GatewayError(`The Antigravity stream failed: ${detail}`, 'TRANSPORT', { cause: error })
       }
       if (result.done) break
       const value = result.value
@@ -142,7 +157,12 @@ export async function* iterateSse(
   }
 }
 
-function withIdleTimeout<T>(promise: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+function withIdleTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  reason: 'idle' | 'total' = 'idle',
+): Promise<T> {
   if (signal?.aborted) {
     return Promise.reject(new GatewayError('The Antigravity stream was cancelled', 'ABORTED'))
   }
@@ -162,7 +182,11 @@ function withIdleTimeout<T>(promise: Promise<T>, timeoutMs: number, signal?: Abo
       if (settled) return
       settled = true
       cleanup()
-      reject(new Error(`idle timeout after ${timeoutMs}ms`))
+      reject(
+        reason === 'total'
+          ? new GatewayError('The Antigravity stream exceeded the total time budget', 'TIMEOUT', { detail: 'total-budget' })
+          : new GatewayError(`The Antigravity stream stalled past the idle timeout (${timeoutMs}ms)`, 'TIMEOUT', { detail: 'idle' }),
+      )
     }, timeoutMs)
     signal?.addEventListener('abort', onAbort, { once: true })
     promise.then(

@@ -221,7 +221,14 @@ export class PluginLogger implements GatewayLogger {
       if (value === undefined) continue
       if (typeof value === 'string') out[key] = this.redact(value)
       else if (typeof value === 'number' || typeof value === 'boolean' || value === null) out[key] = value
-      else out[key] = this.redact(JSON.stringify(value))
+      else {
+        try {
+          out[key] = this.redact(JSON.stringify(value))
+        } catch {
+          // BigInt and cyclic values must not break logging.
+          out[key] = '[unserializable]'
+        }
+      }
     }
     return out
   }
@@ -240,6 +247,11 @@ export class PluginLogger implements GatewayLogger {
   /** Shift the active file into `.1`, moving older siblings up, deleting the oldest. */
   private rotate(): void {
     try {
+      if (this.maxFiles <= 1) {
+        // Keep exactly one file: no hidden `.1` outside the read/clear range.
+        if (fs.existsSync(this.base)) fs.unlinkSync(this.base)
+        return
+      }
       const oldest = `${this.base}.${this.maxFiles - 1}`
       if (this.maxFiles > 1 && fs.existsSync(oldest)) fs.unlinkSync(oldest)
       for (let i = this.maxFiles - 2; i >= 1; i--) {

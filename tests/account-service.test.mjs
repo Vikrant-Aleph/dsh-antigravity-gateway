@@ -111,7 +111,7 @@ test('account RPC serves status/models on a loopback-bound host', async () => {
   const { service } = stubAccount()
   const { ctx, routes } = fakeContext({ host: '127.0.0.1' })
   registerAccountAccess(ctx, service, noopLogger)
-  assert.equal(routes.size, 7)
+  assert.equal(routes.size, 8)
   const status = await callRoute(routes, 'status')
   assert.equal(status.ok, true)
   assert.equal(status.value.loggedIn, false)
@@ -123,7 +123,7 @@ test('account RPC fails closed on a non-loopback host without touching the servi
   const { service, calls } = stubAccount()
   const { ctx, routes } = fakeContext({ host: '0.0.0.0' })
   registerAccountAccess(ctx, service, noopLogger)
-  for (const endpoint of ['status', 'login', 'cancel', 'logout', 'import', 'models', 'switch']) {
+  for (const endpoint of ['status', 'login', 'cancel', 'logout', 'import', 'models', 'switch', 'auto-switch']) {
     const result = await callRoute(routes, endpoint)
     assert.equal(result.ok, false)
     assert.equal(result.error.code, 'loopback-required')
@@ -254,7 +254,7 @@ test('registerAccountAccess disposer removes all RPC routes and disposes the inj
   const { service } = stubAccount()
   const fake = fakeContext({ host: '127.0.0.1' })
   const dispose = registerAccountAccess(fake.ctx, service, noopLogger)
-  assert.equal(fake.routes.size, 7)
+  assert.equal(fake.routes.size, 8)
   dispose()
   assert.equal(fake.routes.size, 0)
   assert.equal(fake.fiberDisposed, 1)
@@ -353,4 +353,94 @@ test('account RPC switch validates accountId, switches account, and notifies cat
 
   await callRoute(routes, 'logout', { accountId: 'a1' })
   assert.ok(events.some((e) => e[0] === 'logout' && e[1] === 'a1' && e[2] === false))
+})
+
+test('logout reports the observable post-state instead of assuming success', async () => {
+  const fakeAuth = {
+    async logout() { /* a store that silently keeps the grant */ },
+    async status() {
+      return { loggedIn: true, backend: 'credentials-service', loginPending: false, activeAccountId: 'a1', accounts: [{ id: 'a1', active: true }] }
+    },
+  }
+  const service = new AccountService({
+    auth: fakeAuth,
+    catalog: { invalidate() {}, onActiveAccountChanged() {}, async list() { return [] } },
+    oauthPort: 0,
+    loginTimeoutMs: 10_000,
+  })
+  const result = await service.logout({})
+  assert.equal(result.loggedOut, false, 'a surviving grant must not be reported as signed out')
+  assert.equal(result.activeAccountId, 'a1')
+})
+
+test('auto-switch persistence failure never claims success or silently enables rotation', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agw-pref-fail-'))
+  try {
+    const preferencesFile = path.join(dir, 'preferences.json')
+    // An existing directory at the target path makes the atomic write fail.
+    fs.mkdirSync(preferencesFile)
+    const service = new AccountService({
+      auth: { async status() { return { loggedIn: false, backend: 'file', loginPending: false } } },
+      catalog: { async list() { return [] } },
+      oauthPort: 0,
+      loginTimeoutMs: 10_000,
+      autoSwitchAccount: true,
+      preferencesFile,
+    })
+    assert.equal(service.getAutoSwitchAccount(), true)
+    await assert.rejects(async () => service.setAutoSwitch(false), (error) => error.code === 'TRANSPORT')
+    assert.equal(service.getAutoSwitchAccount(), false, 'disabling stays safe even when it cannot be saved')
+    assert.throws(() => service.setAutoSwitch(true), (error) => error.code === 'TRANSPORT')
+    assert.equal(service.getAutoSwitchAccount(), false, 'enabling must not be reported or applied')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('account RPC auto-switch validates boolean, updates runtime state, and persists to preferencesFile', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agw-pref-'))
+  const preferencesFile = path.join(dir, 'preferences.json')
+  try {
+    const auth = {
+      async status() { return { loggedIn: true, backend: 'file', loginPending: false, accounts: [] } },
+    }
+    const catalog = {
+      async list() { return [] },
+    }
+    const service = new AccountService({
+      auth,
+      catalog,
+      oauthPort: 0,
+      loginTimeoutMs: 10_000,
+      preferencesFile,
+    })
+    assert.equal(service.getAutoSwitchAccount(), false, 'autoSwitchAccount should default to false')
+    const { ctx, routes } = fakeContext({ host: '127.0.0.1' })
+    registerAccountAccess(ctx, service, noopLogger)
+
+    const bad = await callRoute(routes, 'auto-switch', { enabled: 'yes' })
+    assert.equal(bad.ok, false)
+    assert.equal(bad.error.code, 'bad-request')
+
+    const onRes = await callRoute(routes, 'auto-switch', { enabled: true })
+    assert.equal(onRes.ok, true)
+    assert.equal(onRes.value.autoSwitchAccount, true)
+    assert.equal(service.getAutoSwitchAccount(), true)
+
+    const st = await callRoute(routes, 'status')
+    assert.equal(st.value.autoSwitchAccount, true)
+
+    // Persisted value overrides config default (`false`) on subsequent restart.
+    const reloaded = new AccountService({
+      auth,
+      catalog,
+      oauthPort: 0,
+      loginTimeoutMs: 10_000,
+      autoSwitchAccount: false,
+      preferencesFile,
+    })
+    assert.equal(reloaded.getAutoSwitchAccount(), true)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
