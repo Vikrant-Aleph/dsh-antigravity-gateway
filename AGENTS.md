@@ -9,7 +9,7 @@
 - **定位**：将 Google Antigravity（Cloud Code Assist）模型接入 DeepSeek Harness（DSH）的插件；包名 `dsh-antigravity-gateway`，插件行 ID `dsh-antigravity-gateway`（[cordis.patch.yml](cordis.patch.yml)）。
 - **运行环境**：Node.js `>=20.18.1`（CI 覆盖 Node 20/22/24 × Ubuntu/Windows），TypeScript ESM（`strict` + `noUncheckedIndexedAccess` + `noImplicitOverride`），内置 `node:test`。
 - **核心硬约束**：
-  - `dependencies` 仅保留 `undici`（零额外运行时依赖）；不做过度工程化。
+  - `dependencies` 仅保留 `undici`（零额外运行时依赖）；`optionalDependencies` 只有可选 TLS 指纹库 `wreq-js`（缺失时自动回退 Node 栈，不得变成硬依赖）；不做过度工程化。
   - [client.js](client.js) 保持零 bundler 交付形态与 `window.__ModuleLoader__.load` 契约，且 `apply()` 永不抛异常；由 [tsconfig.client.json](tsconfig.client.json) 与 [client-contract.test.mjs](tests/client-contract.test.mjs) 护卫。
   - 不改变 Antigravity 线缆协议语义、DSH 插件契约或凭据/配置存储格式。
   - 详细协议观测、演进剧本与排障见 [TECHNICAL.md](TECHNICAL.md) / [TECHNICAL.us.md](TECHNICAL.us.md)（按 `D-005` 作为唯一双语技术文档，不在 `docs/` 重复维护副本）。
@@ -28,7 +28,7 @@ src/shared/  ◀── src/protocol/  ◀── src/core/  ◀── src/dsh/  �
 |---|---|---|
 | **共享层** | `src/shared/` | 错误模型（`errors.ts`）、运行时守卫与 `raceWithAbort`（`guards.ts`）、跨平台原子写盘（`fs-atomic.ts`）、前后端共享 RPC 契约（`rpc-contracts.ts`）。**零内部/宿主依赖**。 |
 | **协议层** | `src/protocol/` | 常量（`constants.ts`）、模型路由表（`models.ts`）、FNV-1a 会话元数据（`session-metadata.ts`）、Schema 清洗（`schema-sanitizer.ts`）、Payload 组装（`payload.ts`）、SSE 解析（`response.ts`）、目录/配额纯解析（`catalog-parser.ts`）。**严禁**导入 `@deepseek-ai/*`、`undici`、`node:fs`、`node:http`、`node:net`、`node:child_process` 或 `fs-atomic.ts`。 |
-| **核心层** | `src/core/` | `transport/{proxy,http-client,sse,index}.ts`、凭据存储（`credentials.ts`）、OAuth PKCE（`oauth.ts`）、Auth 状态机（`auth.ts`）、Catalog 缓存（`catalog.ts`）、脱敏轮转日志（`logger.ts`）。**严禁**导入 `@deepseek-ai/*` 或 `src/dsh/`。 |
+| **核心层** | `src/core/` | `transport/{proxy,http-client,wreq,sse,index}.ts`、凭据存储（`credentials.ts`）、OAuth PKCE（`oauth.ts`）、Auth 状态机（`auth.ts`）、Catalog 缓存（`catalog.ts`）、脱敏轮转日志（`logger.ts`）。**严禁**导入 `@deepseek-ai/*` 或 `src/dsh/`。 |
 | **宿主层** | `src/dsh/` | **唯一**允许导入 `@deepseek-ai/*` 的目录。包含 `types.ts`、`config.ts`、`rpc.ts`、`stream-assembler.ts`、`adapter.ts`、`account-service.ts`、`log-service.ts`、`commands.ts`、`prompt-compat.ts`。 |
 | **薄入口** | [src/index.ts](src/index.ts) | 仅做依赖注入、`ctx.effect` 生命周期绑定（含卸载调用 `auth.cancelLogin()`）与受控对外导出。 |
 
@@ -53,7 +53,7 @@ node scripts/release-check.mjs --tag v0.2.0   # 校验包版本、CHANGELOG、RE
 
 - **任务文档**：进行中的专项任务记录在 [docs/tasks/INDEX.md](docs/tasks/INDEX.md)；实施前先读该任务页的有效规格/方案指针。
 - **新增/下线模型或调整档位/枚举**：修改 [src/protocol/models.ts](src/protocol/models.ts) + [tests/models.test.mjs](tests/models.test.mjs)。
-- **Antigravity 上游协议漂移**（UA、字段序、labels、Schema 关键词、SSE 结构）：修改 `src/protocol/` 与 `src/core/transport/` + 对应单测及 [TECHNICAL.md](TECHNICAL.md) / [TECHNICAL.us.md](TECHNICAL.us.md)。
+- **Antigravity 上游协议漂移**（UA、请求头集合/顺序、TLS 形状、字段序、labels、Schema 关键词、SSE 结构）：修改 `src/protocol/`（含 `client-shape.ts`）与 `src/core/transport/` + 对应单测及 [TECHNICAL.md](TECHNICAL.md) / [TECHNICAL.us.md](TECHNICAL.us.md)。
 - **DSH 宿主 SDK / Cordis 接口升级**：修改 `src/dsh/` 与 [client.js](client.js) + [tests/client-contract.test.mjs](tests/client-contract.test.mjs)。
 - **新增或修改前后端 `/api` RPC**：先更新 [src/shared/rpc-contracts.ts](src/shared/rpc-contracts.ts)，再同步 `src/dsh/rpc.ts` 挂载方与 [client.js](client.js)，由契约测试自动校验一致性。
 

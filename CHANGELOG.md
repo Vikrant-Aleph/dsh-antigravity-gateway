@@ -8,6 +8,18 @@ Release notes on GitHub are extracted from the matching section below.
 
 ## [Unreleased]
 
+### Added
+
+- Client impersonation layer for private endpoint calls: the exact CLI header set and order (`Host`, `User-Agent`, `Content-Length`, `Authorization`, `Content-Type`, `Accept-Encoding: gzip`), HTTP/1.1 with fixed-length bodies, and no browser-shaped defaults. The optional `wreq-js` dependency (`tlsFingerprint`, default on, automatic Node fallback when missing or unusable) delegates the TLS ClientHello to Rust + BoringSSL with the captured Go profile; measured `JA4_a`/`JA4_b` match the official capture while `JA3`/`JA4_c` still differ, as documented in TECHNICAL §2.4.
+
+### Changed
+
+- Private POSTs now use undici's low-level `request` writer instead of `fetch`, so `accept: */*`, `accept-language: *`, and `sec-fetch-mode: cors` no longer ride along with the CLI header set (the Node fallback still frames `Host`, `Connection: keep-alive`, and `Content-Length` itself).
+- Pinned the private-call CLI identity to agy 1.5.19 (`cl=1031513713`, the 2026-11-29 consumer capture) instead of the stale 1.5.8 pair (`cl=1020628950`); `buildCliUserAgent` still drops the change list for any other version, so an unpaired "new version + old build number" combination is never sent. The catalog impact on this account is unverified, and 1.5.20 is not adopted because the official updater manifest carries no change list.
+- The wreq transport runs with `timeout: 0` so the total-budget behaviour is identical on both transports: an over-budget stream keeps its delivered output and finishes normally instead of surfacing a transport error, and aborting a stream cancels the body read promptly.
+- Pinned `wreq-js` to `~3.3.0` because the TLS emulation option names are coupled to that minor; a floating minor could silently ignore an option and weaken the fingerprint.
+- `wreq-js` is declared in `optionalDependencies`; `dependencies` remains `undici` only, and the TLS fingerprint layer degrades to Node with a single logged notice.
+
 ## [0.2.2] - 2026-11-29
 
 ### Fixed

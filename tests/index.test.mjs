@@ -132,6 +132,7 @@ test('plugin exports expected Cordis metadata, Config defaults, and deprecated B
   assert.equal(defaults.autoSwitchAccount, false)
   assert.equal(defaults.imageInput, true)
   assert.equal(defaults.useSystemProxy, true)
+  assert.equal(defaults.tlsFingerprint, true)
   assert.equal(defaults.logLevel, 'info')
 })
 

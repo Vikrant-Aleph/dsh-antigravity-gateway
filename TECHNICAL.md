@@ -54,13 +54,14 @@ https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=s
 | **共享** | [fs-atomic.ts](src/shared/fs-atomic.ts) | 唯一临时文件名原子写盘与失败清理 |
 | **共享** | [rpc-contracts.ts](src/shared/rpc-contracts.ts) | 前后端共享 `/api` RPC 通道、命名空间、端点与 DTO 契约 |
 | **协议** | [constants.ts](src/protocol/constants.ts) | OAuth 客户端、端点、路径、CLI 身份、Claude 提示常量 |
+| **协议** | [client-shape.ts](src/protocol/client-shape.ts) | 私有请求头集合/顺序（`buildAgyRequestHeaders`）与 CLI ClientHello 抓包参数/TLS 模拟块（`AGY_TLS_PROFILE`、`buildAgyTlsEmulation`） |
 | **协议** | [models.ts](src/protocol/models.ts) | 固定模型目录、wire 枚举、档位解析、别名规范化（§3） |
 | **协议** | [session-metadata.ts](src/protocol/session-metadata.ts) | FNV-1a 64 会话键、`RequestSessionStore` 与 labels 元数据（§4.2） |
 | **协议** | [schema-sanitizer.ts](src/protocol/schema-sanitizer.ts) | 工具参数 JSON Schema 白名单清洗与空 schema 占位（§4.3） |
 | **协议** | [payload.ts](src/protocol/payload.ts) | envelope、字段序、消息/工具映射、Claude 变换、签名回放（§4） |
 | **协议** | [response.ts](src/protocol/response.ts) | SSE 事件解析、usage、finishReason、签名提取（§5） |
 | **协议** | [catalog-parser.ts](src/protocol/catalog-parser.ts) | `fetchAvailableModels`/配额/账号等级纯解析、`selectQuotaForModel` 与 `accountCacheKey`（§3.2） |
-| **核心** | [transport/](src/core/transport/index.ts) | 环境变量/Windows 系统代理（`proxy.ts`）、有界 `Dispatcher` 池（`http-client.ts`）、即时中止 SSE 迭代（`sse.ts`） |
+| **核心** | [transport/](src/core/transport/index.ts) | 环境变量/Windows 系统代理（`proxy.ts`）、有界 `Dispatcher` 池与私有 POST 写入（`http-client.ts`）、可选 wreq-js TLS 指纹传输（`wreq.ts`）、即时中止 SSE 迭代（`sse.ts`） |
 | **核心** | [credentials.ts](src/core/credentials.ts) | 多账号 `CredentialVault`（单账号向后兼容 v1）、`withWriteLock` 原子镜像与共享项目 ID 隔离（§8） |
 | **核心** | [oauth.ts](src/core/oauth.ts) | PKCE S256、环回回调服务器、令牌交换/刷新与 `id_token` 邮箱解析（§8） |
 | **核心** | [auth.ts](src/core/auth.ts) | 多账号登录编排、按账号隔离的单飞刷新/代数守卫、账号切换、项目发现、显式导入（§8） |
@@ -79,20 +80,43 @@ https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=s
 
 ## 2. 客户端身份
 
-### 2.1 请求头
+### 2.1 请求头与 HTTP 形态
 
-| 头 | 值 | 说明 |
-|---|---|---|
-| `User-Agent` | `antigravity/cli/1.5.8 (aidev_client; os_type=windows; arch=amd64; cl=1020628950; auth_method=consumer)` | agy CLI 1.5.8 抓包形状；平台/架构按真实值 |
-| `Authorization` | `Bearer <access token>` | OAuth 令牌 |
-| `Content-Type` | `application/json` | |
-| `Accept-Encoding` | `gzip` | undici 自动解压 |
+私有端点请求按 agy CLI 1.5.18/1.5.19 抓包（2026-11-28/29）构造**固定集合与顺序**的头，
+唯一事实来源是 [client-shape.ts](src/protocol/client-shape.ts) 的 `buildAgyRequestHeaders`：
 
-与 CLI 的差异（如实记录）：CLI 内容请求走 HTTP/1.1 `Transfer-Encoding:
-chunked`（core 的 `buildAgyCliHeaderPairs`），本插件用 undici 的
-Content-Length 形态。截至 2026-11-22 没有证据表明端点检查这一层；
-CLIProxyAPI 等第三方实现同样用普通 HTTP 客户端正常工作。若将来出现
-400/403 且怀疑传输形态，这是第一个排查点。
+| 顺序 | 头 | 值 | 说明 |
+|---|---|---|---|
+| 1 | `Host` | 目标主机（含非默认端口） | |
+| 2 | `User-Agent` | `antigravity/cli/1.5.19 (aidev_client; os_type=windows; arch=amd64; cl=1031513713; auth_method=consumer)` | 平台/架构按真实值；版本说明见下 |
+| 3 | `Content-Length` | 正文 UTF-8 字节数 | 1.5.18 起为定长正文，不再 chunked |
+| 4 | `Authorization` | `Bearer <access token>` | |
+| 5 | `Content-Type` | `application/json` | |
+| 6 | `Accept-Encoding` | `gzip` | 两条路径都解码 gzip |
+
+CLI 不发 `Accept`、`Connection`、client hints 或 tracing 头；本插件同样不发。
+两条传输路径的差异：
+
+- **wreq-js 路径**（可选依赖，见 §2.4）：6 个头、大小写与顺序逐项一致，
+  HTTP/1.1 定长正文。`tests/transport-fingerprint.test.mjs` 用真实 wreq 对本地
+  回环服务抓原始报文，断言正是上表顺序（wreq-js 3.3.0，2026-11-30）。
+- **Node 回退路径**（undici 低层 `request`）：只写同一组应用头，`Host`、
+  `Connection: keep-alive`、`Content-Length` 由 undici 定位；`Connection`
+  是回退路径多出的一个头。旧实现用 undici `fetch` 会追加 `accept: */*`、
+  `accept-language: *`、`sec-fetch-mode: cors`，该路径已改掉（由本地原始报文
+  测试护卫，见 `tests/transport-fingerprint.test.mjs`）。该路径也不再自动跟随
+  3xx（旧 `fetch` 会跟随）；观测到的私有 POST 都直接返回 2xx/4xx/5xx，出现
+  3xx 时按 HTTP 错误分类，反而更容易暴露异常重定向。
+
+CLI 版本号：UA 固定 **1.5.19**（`cl=1031513713`，2026-11-29 的 consumer 抓包，
+见 Stravia 调研文档）。该构建号也已在本机对**官方 1.5.19 Linux x64 发行产物**
+做静态核对（`strings`/字节扫描，未执行二进制：`cl=1031513713` 内嵌在
+`antigravity` 中；整条 UA 由 `cl=%d`、`%s/%s`、`aidev_client` 等片段拼接，
+不以完整字面量存储）。更早的 1.5.8 观测值为 `cl=1020628950`。`cl` 与版本
+一一绑定：`buildCliUserAgent` 在版本不等于固定值时直接省略 `cl`，不会发出
+“新版本 + 旧构建号”的组合。截至 2026-11-30 官方最新为 **1.5.20**，但
+updater manifest 只有 `version`/`url`/`sha512`、没有 `cl`，因此不跟进；
+UA 版本对本账号模型目录的影响也未实测，列为待确认。
 
 本插件**不发送** `X-DeepSeek-Harness-Attribution` 次级署名头
 （dsh-antigravity-auth 发送它以保持 DSH 署名诚实）。这是有意取舍：
@@ -128,12 +152,56 @@ shell 代理环境变量——系统代理自动检测让插件与浏览器/IDE 
 （实测：TUN 关闭时直连超时，系统代理可达）。传输失败日志携带 undici
 cause 链的错误码（如 `UND_ERR_CONNECT_TIMEOUT`），便于区分断网与代理故障。
 
-### 2.4 TLS
+### 2.4 TLS 指纹（可选 wreq-js）
 
-Node（undici/OpenSSL）栈，不是 CLI 的 Electron/BoringSSL 指纹。
-core 库实现原始 TLS 传输是为了复刻 CLI 形态；截至调查日没有端点检查
-TLS 指纹的证据（dsh-antigravity-auth 的文档也未将其列为检测项）。
-若将来出现指纹门禁，参考 dsh-opencode-bridge 的 wreq-js 方案。
+官方 CLI 是 Go 程序，ClientHello 与 Node/OpenSSL 不同：13 个固定 cipher 套件
+（TLS 1.3 套件排在最后）、Go 自己的扩展顺序、ALPN 只提供 `http/1.1`、
+post-quantum key share。Node 的 `tls` 模块无法表达扩展顺序、GREASE 与这些参数，
+所以默认路径仍是 Node/OpenSSL；装上可选依赖 [`wreq-js`](https://github.com/sqdshguy/wreq-js)
+（Rust + BoringSSL）后，私有请求的握手交给它执行，参数取自抓包
+（[shape/data/antigravity.json](https://github.com/Stravia-AI/StraviaPlatform/blob/main/backend/crates/stravia-core/src/plugin/network/shape/data/antigravity.json)，
+JA3 `03117a8ed39ef02427ebbc39f121275c`、JA4 `t13d1312h1_f57a46bbacb6_f50d94e863eb`）。
+
+本机测量（wreq-js 3.3.0，loopback 捕获，`tests/tls-fingerprint.test.mjs`）：
+
+| 项 | 官方抓包 | 模拟结果 |
+|---|---|---|
+| ALPN | `http/1.1` | 一致 |
+| cipher 集合（13 个） | Go 顺序（TLS 1.3 最后） | 集合一致；BoringSSL 把 TLS 1.3 排在最前 |
+| 扩展顺序 | 0,11,65281,23,18,5,10,13,**50**,16,43,51 | 0,11,65281,23,18,5,10,13,16,43,51,**45** |
+| supported_groups | 含 2 个 hybrid 组与 P-521 | 仅 `X25519MLKEM768`/`X25519`/`P-256`/`P-384` |
+| signature_algorithms | 含 0x0904–0x0906（PSS-PSS） | BoringSSL 不支持这三个 |
+| JA3 | `03117a8e…` | `85d41ad3…`（不同） |
+| JA4 | `t13d1312h1_f57a46bbacb6_f50d94e863eb` | `t13d1312h1_f57a46bbacb6_0a5e7f90ff84` |
+
+结论：`JA4_a`（协议/版本/SNI/套件数/扩展数/ALPN）与 `JA4_b`（排序后套件哈希）
+与官方一致，`JA3` 与 `JA4_c` 不一致（`JA4_c` 随 wreq/BoringSSL 版本可能变化，
+测试会打印实测值）。**不宣称逐字节复刻或等价指纹**——这是"尽量靠近"的可选层。
+测量方法是本机 loopback 抓 ClientHello，断言 ALPN、cipher 集合、扩展顺序前 11 项
+与"无 GREASE"，并用官方规范重算抓包 JA4 校验测量实现；不访问外网。
+
+参数位置：[client-shape.ts](src/protocol/client-shape.ts)（`AGY_TLS_PROFILE`、
+`buildAgyTlsEmulation`）→ [wreq.ts](src/core/transport/wreq.ts)（可选模块加载、
+按代理分池、`createTransport`）；[http-client.ts](src/core/transport/http-client.ts)
+决定每次私有请求走哪条路径。
+
+超时归属：wreq 路径显式传 `timeout: 0`（不设整请求期限），连接由
+`connectTimeout`、正文停顿由 `readTimeout`、响应头等待由 `readTimeout` 与
+调用方 signal 共同约束；`requestTimeoutMs` 的总预算仍由适配器 deadline 执行——
+超预算时保留已输出并正常结束（T-0001 A2），不会变成传输错误。两条路径的预算
+语义因此一致（REVIEW-001 R-001；响应头亦受 `readTimeout` 约束见 REVIEW-002
+R-009）。
+
+回退语义：`wreq-js` 在 `optionalDependencies` 中，未安装、原生绑定缺失或
+`createTransport` 失败时记录一次日志并**永久**回退 Node 栈（不静默、不逐请求
+重试）。依赖范围固定为 `~3.3.0`：`emulation.tlsOptions` 的字段名与 3.3 版本
+绑定，浮动 minor 可能被静默忽略而退化成更弱的指纹（REVIEW-001 R-002）。
+OAuth 令牌交换与 userinfo 仍走 Node `fetch`：官方 CLI 的 OAuth 客户端
+是 `Go-http-client` 形态，不在本层伪装范围内。代理仍按 §2.3 解析，wreq 传输
+按代理 URL 建独立连接池（与 undici dispatcher 池同 key、上限 4）。
+
+截至 2026-11-22 没有端点检查 TLS 指纹的证据；这一层是按参考实现做的预防性
+对齐，不保证降低风控或封号概率。
 
 ## 3. 模型目录与路由
 
@@ -328,6 +396,7 @@ Claude 的 functionCall 只给第一个带签名（CLI 行为）。replayState �
 | maxImageBytes | 10MiB | 单图上限 |
 | proxyUrl | '' | 显式代理 |
 | useSystemProxy | true | 无 env/配置时读 Windows 系统代理 |
+| tlsFingerprint | true | §2.4：可选 wreq-js TLS 指纹；缺失/失败自动回退 Node 栈 |
 | logLevel / logDir / logMaxBytes / logMaxFiles | info / 自动 / 512KiB / 5 | §9 |
 | credentialFile | '' | 文件回退路径覆盖 |
 | dumpRequestsTo | 未设 | 请求落盘诊断 |
@@ -470,7 +539,7 @@ RPC（read/stat/clear/level），同一 `LogService` 实现，经 `src/dsh/rpc.t
 - **架构与契约守卫**：[architecture.test.mjs](tests/architecture.test.mjs) 校验四层单向依赖与无循环引用；[client-contract.test.mjs](tests/client-contract.test.mjs) 校验 `client.js` 加载安全、`#agw-styles` 去重与前后端 `rpc-contracts.ts` 100% 一致；
 - **端到端集成（本机假端点）**：文本/并行同名工具调用/401 刷新重放/404 禁用原因诊断/429 与预检及流内 429 自动切号（并发 CAS）/503 容量退避恢复/流内错误/空响应/多轮思考签名回放/卸载释放回调端口与 RPC 路由。
 
-CI：Node 22/24 × Ubuntu/Windows 矩阵，执行 `typecheck` + `build` + `test:only` + 打包产物校验 + 工作树清洁检查。
+CI：Node 20/22/24 × Ubuntu/Windows 矩阵，执行 `typecheck` + `build` + `test:only` + 打包产物校验 + 工作树清洁检查。
 发布：推 `v*` 标签 → 身份校验（标签=package.json=CHANGELOG 小节=README 引用）→ 全量校验 → 打包校验（禁止包含 `.npm-cache/`、`node_modules/`、`docs/refactoring/`）→ SHA256 → GitHub Release。
 
 ### 常见变更演进剧本（Playbooks）
@@ -487,7 +556,7 @@ CI：Node 22/24 × Ubuntu/Windows 矩阵，执行 `typecheck` + `build` + `test:
 
 ### 已验证运行环境与典型排障
 
-- **已验证环境**：Node.js `24.18.0`（Windows 11 本地实测通过离线验证；CI 覆盖 Ubuntu/Windows × Node 22/24）；DSH 目标开发基线 `@deepseek-ai/dsh-llm@0.2.2-rc.5` / `@deepseek-ai/cordis@4.1.0`。真实 Google 上游调用与 DSH Desktop 完整宿主流程需在宿主内人工验证。
+- **已验证环境**：Node.js `24.18.0`（Windows 11 本地实测通过离线验证；CI 覆盖 Ubuntu/Windows × Node 20/22/24）；DSH 目标开发基线 `@deepseek-ai/dsh-llm@0.2.2-rc.5` / `@deepseek-ai/cordis@4.1.0`。真实 Google 上游调用与 DSH Desktop 完整宿主流程需在宿主内人工验证。
 - **典型错误定位（排查时只看脱敏日志 `antigravity_gateway_log`）**：
   - `AUTH` / 401 重放失败：检查登录态（`/agw status`）或重新 `/agw login` / `/agw import`。
   - `MODEL_UNSUPPORTED`（404）：账号计划未包含该模型或上游暂未开放，在设置页「模型」tab 或 `/agw models` 查看上游 `reasonTitle`/`reasonDetail`。

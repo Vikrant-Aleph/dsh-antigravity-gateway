@@ -27,6 +27,7 @@ Google Antigravity 的模型：Claude、Gemini、GPT-OSS。自带 Google OAuth �
 | 多账号自动切换 | 某账号额度耗尽时可切换至可用备用账号并保留原所选模型（`autoSwitchAccount: false` 默认关闭；开启自动轮切可能存在封号风险） |
 | 诊断日志 | 通过 `antigravity_gateway_log` 工具（read/stat/level/clear）或设置页日志面板查看，有界、脱敏、轮转 |
 | 图片输入 | 会话图片附件以 `inlineData` 发送（可配置单图字节上限） |
+| 客户端伪装 | 私有请求按 CLI 抓包发送固定的头集合与顺序（`Host`→`Accept-Encoding`、无浏览器缺省头、HTTP/1.1、定长正文）；可选 `wreq-js` 把握手指纹对齐到官方 Go 客户端形状 |
 
 与 `dsh-antigravity-auth` **可共存**：provider 路由名不同，互不冲突；
 `/agw import` 还能显式复用它的已登录账号（只读，不改动它的存储）。
@@ -131,6 +132,7 @@ dsh plugin --profile desktop add .
     imageInput: true                  # 图片附件 inlineData 输入
     proxyUrl: ''                      # 显式 HTTP 代理；空则读 HTTPS_PROXY 等
     useSystemProxy: true              # 无 env 时读 Windows 系统代理
+    tlsFingerprint: true              # 可选 wreq-js TLS 指纹（缺失自动回退）
     logLevel: info                    # debug|info|warn|error|off
     oauthPort: 51121
 ```
@@ -142,6 +144,38 @@ ProxyServer，5 分钟缓存，`useSystemProxy: false` 可关）的顺序取用�
 GUI 启动的 Host 不会继承 shell 的代理环境变量，系统代理自动检测让插件与
 浏览器/IDE 走同一路由。网络排查可参考 dsh-antigravity-auth README 的
 代理方案说明。
+
+## 客户端伪装
+
+插件按官方 CLI 的抓包形状发请求，目标是"行为上尽量像真客户端"，不承诺、
+也不能保证绕过任何检测：
+
+- **请求头**：私有端点固定发送 `Host`、`User-Agent`、`Content-Length`、
+  `Authorization`、`Content-Type`、`Accept-Encoding: gzip`，顺序与大小写按
+  agy 1.5.18/1.5.19 抓包；不发 `Accept`、`Connection`、client hints 或
+  tracing 头。旧实现用 undici `fetch` 会自动追加 `accept-language`、
+  `sec-fetch-mode` 等浏览器头，本插件已改用 undici 的低层请求 API 避免
+  这类多余头。
+- **回退路径**：未安装可选依赖、原生绑定不可用或设了 `tlsFingerprint: false`
+  时，`Host`/`Connection`/`Content-Length` 由 Node/undici 写入，顺序与抓包
+  不完全一致且会多一个 `Connection`；应用层的头集合不变（详见 TECHNICAL §2.1）。
+- **HTTP 形态**：HTTP/1.1、`Content-Length` 定长正文、请求体不压缩、
+  响应按 gzip 解码。
+- **TLS 指纹（可选）**：安装可选依赖 [`wreq-js`](https://github.com/sqdshguy/wreq-js)
+  （Rust + BoringSSL；npm/pnpm 默认会装 optionalDependencies，宿主跳过可选依赖
+  或原生绑定不可用时自动回退 Node TLS）后，私有请求的 ClientHello 按官方 Go
+  客户端的抓包参数生成：ALPN 只提供 `http/1.1`、13 个 cipher 套件、固定扩展
+  顺序、关闭 GREASE 与 session ticket。本机实测 JA4 前缀
+  `t13d1312h1_f57a46bbacb6` 与官方抓包一致。
+- **已知差异**（如实记录，不宣称逐字节复刻）：BoringSSL 把 TLS 1.3 套件排在
+  cipher 列表最前（Go 放在最后）、`signature_algorithms_cert` 扩展无法模拟、
+  `psk_key_exchange_modes` 总会多出、两个 hybrid 曲线组与 PSS-PSS 签名算法
+  不受支持，因此 **JA3 与 JA4_c 与官方不同**。完整对照与测量方法见
+  [TECHNICAL.md](TECHNICAL.md) §2.4。
+
+`tlsFingerprint: false` 可关闭 TLS 层。伪装不改变账号风险：第三方登录本身
+仍可能被限制或封禁；`wreq-js` 缺失或原生绑定不可用时只记录一次日志并回退
+Node TLS，不会阻断请求。
 
 ## 诊断日志
 
@@ -188,7 +222,7 @@ git push origin main v0.1.1
 `release.yml` 会校验标签/版本/CHANGELOG 一致 → `npm ci` → 构建 + 离线测试 →
 打包并校验归档内容 → SHA256 校验和 → 创建 GitHub Release（说明取自
 CHANGELOG 对应小节，附 tgz 与 SHA256SUMS）。已存在的 Release 不会被覆盖。
-CI（`ci.yml`）在每次 push/PR 时跑 Node 22/24 × Ubuntu/Windows 矩阵。
+CI（`ci.yml`）在每次 push/PR 时跑 Node 20/22/24 × Ubuntu/Windows 矩阵。
 
 ## 已知限制
 
@@ -196,8 +230,11 @@ CI（`ci.yml`）在每次 push/PR 时跑 Node 22/24 × Ubuntu/Windows 矩阵。
   其他绑定下账号操作按安全策略关闭（与 dsh-antigravity-auth 一致）。
 - 只做文本输出；图片生成、搜索 grounding、视频理解不在本插件范围
   （可继续用 dsh-antigravity-auth 的对应能力）。
-- TLS 用 Node 栈，不是 CLI 的 Electron 指纹；截至 2026-11-22 端点不检查
-  TLS 指纹（有日期的观测，见 TECHNICAL §2.4）。
+- TLS 默认仍是 Node/OpenSSL 栈；装上可选 `wreq-js` 后私有请求的
+  ClientHello 按官方 Go 客户端参数生成，但 JA3/JA4_c 仍与官方抓包不同
+  （`JA4_a`/`JA4_b` 一致，见 TECHNICAL §2.4）。User-Agent 固定为 CLI 1.5.19 的
+  consumer 抓包值（`cl=1031513713`）；官方已发布 1.5.20，但其 updater
+  manifest 不含构建号，故未跟进；UA 版本对本账号目录的影响也未实测。
 - 模型可用性与限额以账号后端为准；固定快照中的限额为社区抓包观测值，
   非官方公布值。
 

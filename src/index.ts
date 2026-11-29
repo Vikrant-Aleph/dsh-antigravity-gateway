@@ -99,6 +99,8 @@ export function apply(
     idleTimeoutMs: cfg.idleTimeoutMs,
     ...(cfg.proxyUrl ? { proxyUrl: cfg.proxyUrl } : {}),
     useSystemProxy: cfg.useSystemProxy,
+    tlsFingerprint: cfg.tlsFingerprint,
+    logger,
   })
   const lifecycle = new AbortController()
   ctx.effect(() => () => {

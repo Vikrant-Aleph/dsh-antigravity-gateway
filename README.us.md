@@ -31,6 +31,7 @@ import from the settings page.
 | Multi-account failover | Optional backup-account failover on quota exhaustion while keeping the selected model (`autoSwitchAccount: false` by default; automatic rotation may risk account suspension/ban) |
 | Diagnostic log | `antigravity_gateway_log` tool (read/stat/level/clear) and Settings log panel; bounded, redacted, rotated |
 | Image input | Session image attachments sent as `inlineData` (configurable per-image cap) |
+| Client impersonation | Private calls send the CLI's captured header set and order (`Host` → `Accept-Encoding`, no browser defaults, HTTP/1.1, fixed-length bodies); optional `wreq-js` aligns the TLS handshake with the official Go client shape |
 
 Coexists with `dsh-antigravity-auth`: distinct provider routes, no conflicts.
 `/agw import` explicitly reuses its signed-in account (read-only; its store is
@@ -142,6 +143,7 @@ The plugin row id is `dsh-antigravity-gateway`. Common fields (full schema in
     imageInput: true                  # inlineData image input
     proxyUrl: ''                      # explicit HTTP proxy; empty reads HTTPS_PROXY etc.
     useSystemProxy: true              # fall back to the Windows system proxy when no env
+    tlsFingerprint: true              # optional wreq-js TLS fingerprint (falls back when missing)
     logLevel: info                    # debug|info|warn|error|off
     oauthPort: 51121
 ```
@@ -155,6 +157,47 @@ ProxyServer, cached 5 minutes, disable with `useSystemProxy: false`), with
 shell proxy env vars; system-proxy auto-detection keeps the gateway on the
 same route as the user's browser and IDE. The proxy notes in the
 dsh-antigravity-auth README apply as well.
+
+## Client impersonation
+
+Private calls follow the official CLI's captured wire shape so the traffic
+looks like the real client. This is best-effort behaviour, not a promise of
+bypassing any detection:
+
+- **Headers**: private endpoints receive exactly `Host`, `User-Agent`,
+  `Content-Length`, `Authorization`, `Content-Type`, and
+  `Accept-Encoding: gzip`, in the order and casing captured from agy
+  1.5.18/1.5.19. No `Accept`, `Connection`, client hints, or tracing headers.
+  The Node fallback previously used `fetch`, which appends
+  `accept-language` and `sec-fetch-mode`; it now uses undici's low-level
+  request writer so those browser defaults never appear.
+- **Fallback path**: without the optional dependency, when its native binding
+  is unusable, or with `tlsFingerprint: false`, `Host`/`Connection`/
+  `Content-Length` are placed by Node/undici — the order differs from the
+  capture and one extra `Connection` header appears; the application header
+  set is unchanged (TECHNICAL §2.1).
+- **HTTP shape**: HTTP/1.1, fixed-length bodies, uncompressed request bodies,
+  gzip-decoded responses.
+- **TLS fingerprint (optional)**: with the optional
+  [`wreq-js`](https://github.com/sqdshguy/wreq-js) dependency (Rust +
+  BoringSSL; npm/pnpm install optionalDependencies by default, and the plugin
+  falls back to Node TLS when the host skips them or the native binding is
+  unusable) the private ClientHello follows the captured Go client
+  parameters: ALPN `http/1.1` only, the same 13 cipher suites, the captured
+  extension order, GREASE and session tickets disabled. Measured locally, the
+  JA4 prefix `t13d1312h1_f57a46bbacb6` matches the official capture.
+- **Known differences** (recorded, not a byte-for-byte replay): BoringSSL
+  lists the TLS 1.3 suites first (Go lists them last),
+  `signature_algorithms_cert` cannot be emitted, `psk_key_exchange_modes` is
+  always added, and two hybrid curve groups plus the PSS-PSS signature
+  algorithms are unsupported. **JA3 and JA4_c therefore differ from the
+  official capture**; the full comparison and measurement method are in
+  [TECHNICAL.us.md](TECHNICAL.us.md) §2.4.
+
+Set `tlsFingerprint: false` to disable the TLS layer. Impersonation does not
+change account risk: third-party sign-in itself may still be limited or
+banned. When `wreq-js` (or its native binding) is unavailable the plugin logs
+once and falls back to the Node TLS stack.
 
 ## Diagnostic log
 
@@ -209,7 +252,7 @@ git push origin main v0.1.1
 offline tests → pack and validate the archive → SHA256 checksums → create the
 GitHub Release (notes extracted from the matching CHANGELOG section; tgz and
 SHA256SUMS attached). Existing releases are never overwritten. CI (`ci.yml`)
-runs a Node 22/24 × Ubuntu/Windows matrix on every push/PR.
+runs a Node 20/22/24 × Ubuntu/Windows matrix on every push/PR.
 
 ## Known limitations
 
@@ -218,8 +261,13 @@ runs a Node 22/24 × Ubuntu/Windows matrix on every push/PR.
   (same policy as dsh-antigravity-auth).
 - Text output only. Image generation, search grounding, and video
   understanding stay with other plugins (e.g. dsh-antigravity-auth).
-- TLS is Node's stack, not the CLI's Electron fingerprint; the endpoint does
-  not currently gate on it (dated observation, TECHNICAL §2.4).
+- TLS is still Node's OpenSSL stack by default; with the optional `wreq-js`
+  module the private-call ClientHello follows the official Go client
+  parameters, but JA3/JA4_c still differ from the capture (`JA4_a`/`JA4_b`
+  match, see TECHNICAL §2.4). The User-Agent pins the CLI 1.5.19 consumer
+  capture (`cl=1031513713`); 1.5.20 is released but its updater manifest
+  carries no build number, so it is not followed, and the catalog impact of
+  the UA version on this account is unverified.
 - Model availability and limits follow the account's backend; pinned limits
   are community-capture observations, not official publications.
 

@@ -58,13 +58,14 @@ Modules:
 | **Shared** | [fs-atomic.ts](src/shared/fs-atomic.ts) | Cross-platform atomic file writes with unique temp filenames & failure cleanup |
 | **Shared** | [rpc-contracts.ts](src/shared/rpc-contracts.ts) | Shared `/api` RPC channel, namespaces, endpoints, and DTO contracts |
 | **Protocol** | [constants.ts](src/protocol/constants.ts) | OAuth client, endpoints, paths, CLI identity, Claude prompt constants |
+| **Protocol** | [client-shape.ts](src/protocol/client-shape.ts) | Private header set/order (`buildAgyRequestHeaders`) and the captured CLI ClientHello profile / TLS emulation block (`AGY_TLS_PROFILE`, `buildAgyTlsEmulation`) |
 | **Protocol** | [models.ts](src/protocol/models.ts) | Pinned catalog, wire enums, tier resolution, alias normalization (§3) |
 | **Protocol** | [session-metadata.ts](src/protocol/session-metadata.ts) | FNV-1a 64 session keys, `RequestSessionStore`, and request labels (§4.2) |
 | **Protocol** | [schema-sanitizer.ts](src/protocol/schema-sanitizer.ts) | Tool-parameter JSON Schema whitelist projection & empty-schema placeholder (§4.3) |
 | **Protocol** | [payload.ts](src/protocol/payload.ts) | Envelope, field order, message/tool mapping, Claude transforms, signature replay (§4) |
 | **Protocol** | [response.ts](src/protocol/response.ts) | SSE event parsing, usage, finishReason, signature extraction (§5) |
 | **Protocol** | [catalog-parser.ts](src/protocol/catalog-parser.ts) | Pure parsers for `fetchAvailableModels`, quota summary, tier metadata, `selectQuotaForModel`, and `accountCacheKey` (§3.2) |
-| **Core** | [transport/](src/core/transport/index.ts) | Env/Windows proxy (`proxy.ts`), bounded `Dispatcher` pool (`http-client.ts`), abort-responsive SSE (`sse.ts`) |
+| **Core** | [transport/](src/core/transport/index.ts) | Env/Windows proxy (`proxy.ts`), bounded `Dispatcher` pool and private POST writer (`http-client.ts`), optional wreq-js TLS fingerprint transport (`wreq.ts`), abort-responsive SSE (`sse.ts`) |
 | **Core** | [credentials.ts](src/core/credentials.ts) | Multi-account `CredentialVault` (v1 backward-compatible), `withWriteLock` atomic mirror & shared project ID isolation (§8) |
 | **Core** | [oauth.ts](src/core/oauth.ts) | PKCE S256, loopback callback server, token exchange/refresh & `id_token` email extraction (§8) |
 | **Core** | [auth.ts](src/core/auth.ts) | Multi-account login orchestration, per-account single-flight refresh & generation guards, account switching, project discovery, explicit import (§8) |
@@ -84,21 +85,53 @@ receives from fetchAvailableModels.
 
 ## 2. Client identity
 
-### 2.1 Request headers
+### 2.1 Request headers and HTTP shape
 
-| Header | Value | Notes |
-|---|---|---|
-| `User-Agent` | `antigravity/cli/1.5.8 (aidev_client; os_type=windows; arch=amd64; cl=1020628950; auth_method=consumer)` | agy CLI 1.5.8 capture shape; platform/arch are truthful |
-| `Authorization` | `Bearer <access token>` | OAuth token |
-| `Content-Type` | `application/json` | |
-| `Accept-Encoding` | `gzip` | undici decompresses automatically |
+Private calls send the **fixed header set and order** captured from agy CLI
+1.5.18/1.5.19 (2026-11-28/29). The single source of truth is
+`buildAgyRequestHeaders` in [client-shape.ts](src/protocol/client-shape.ts):
 
-Difference from the CLI (recorded honestly): CLI content requests use
-HTTP/1.1 `Transfer-Encoding: chunked` (core's `buildAgyCliHeaderPairs`); this
-plugin sends undici's Content-Length form. As of 2026-11-22 there is no
-evidence the endpoint checks this layer; third-party implementations such as
-CLIProxyAPI work with ordinary HTTP clients. If a future 400/403 suggests
-transport-shape gating, this is the first suspect.
+| Order | Header | Value | Notes |
+|---|---|---|---|
+| 1 | `Host` | target host (including a non-default port) | |
+| 2 | `User-Agent` | `antigravity/cli/1.5.19 (aidev_client; os_type=windows; arch=amd64; cl=1031513713; auth_method=consumer)` | platform/arch are truthful; version note below |
+| 3 | `Content-Length` | UTF-8 body byte count | fixed-length bodies since 1.5.18, no chunking |
+| 4 | `Authorization` | `Bearer <access token>` | |
+| 5 | `Content-Type` | `application/json` | |
+| 6 | `Accept-Encoding` | `gzip` | both paths decode gzip |
+
+The CLI sends no `Accept`, `Connection`, client hints or tracing headers, and
+neither does this plugin. Differences between the two transports:
+
+- **wreq-js path** (optional dependency, see §2.4): all six headers with the
+  captured casing and order, HTTP/1.1 fixed-length body.
+  `tests/transport-fingerprint.test.mjs` drives the real wreq transport
+  against a loopback listener and asserts the raw head is exactly the table
+  (wreq-js 3.3.0, 2026-11-30).
+- **Node fallback** (undici's low-level `request`): writes the same
+  application headers; `Host`, `Connection: keep-alive`, and
+  `Content-Length` are placed by undici, so `Connection` is one extra header
+  on this path. The previous undici `fetch` implementation appended
+  `accept: */*`, `accept-language: *`, and `sec-fetch-mode: cors`; that is
+  gone (guarded by a raw-request test in
+  `tests/transport-fingerprint.test.mjs`). This path also no longer follows
+  3xx redirects (the old `fetch` did); observed private POSTs answer directly
+  with 2xx/4xx/5xx, and a 3xx is classified as an HTTP error, which surfaces
+  an unexpected redirect instead of hiding it.
+
+CLI version: the UA pins **1.5.19** (`cl=1031513713`, the 2026-11-29 consumer
+capture reported in Stravia's research). That build number was also checked
+locally against the **official 1.5.19 Linux x64 release** by static scanning
+(the binary was not executed): `cl=1031513713` is embedded in `antigravity`,
+while the full UA is assembled from `cl=%d`, `%s/%s`, `aidev_client` and other
+fragments rather than stored as one literal. The earlier 1.5.8 observation
+was `cl=1020628950`. The change list is bound to exactly one version:
+`buildCliUserAgent` omits `cl` for any other version, so a "new version + old
+build number" combination is never sent. As of 2026-11-30 the latest official
+release is **1.5.20**, but its updater manifest carries only
+`version`/`url`/`sha512` and no change list, so it is not adopted. The
+catalog impact of the UA version on this account is also unverified and
+remains to be confirmed.
 
 This plugin does **not** send the `X-DeepSeek-Harness-Attribution` secondary
 header (dsh-antigravity-auth sends it to keep DSH attribution truthful).
@@ -140,13 +173,72 @@ answers). Transport-failure logs carry the undici cause-chain code (e.g.
 `UND_ERR_CONNECT_TIMEOUT`) so dead networks and dead proxies are
 distinguishable.
 
-### 2.4 TLS
+### 2.4 TLS fingerprint (optional wreq-js)
 
-Node's stack (undici/OpenSSL), not the CLI's Electron/BoringSSL fingerprint.
-The core library implements a raw TLS transport to mirror the CLI shape; as
-of the snapshot date there is no evidence of TLS fingerprint gating
-(dsh-antigravity-auth's docs do not list it as a check either). If a
-fingerprint gate appears, see dsh-opencode-bridge's wreq-js approach.
+The official CLI is a Go program, so its ClientHello differs from
+Node/OpenSSL: 13 fixed cipher suites with the TLS 1.3 suites last, Go's own
+extension order, ALPN offering only `http/1.1`, and a post-quantum key share.
+Node's `tls` module cannot express extension order, GREASE, or those
+parameters, so Node/OpenSSL remains the default path. With the optional
+[`wreq-js`](https://github.com/sqdshguy/wreq-js) dependency (Rust +
+BoringSSL) private handshakes are delegated to it using the captured profile
+([shape/data/antigravity.json](https://github.com/Stravia-AI/StraviaPlatform/blob/main/backend/crates/stravia-core/src/plugin/network/shape/data/antigravity.json),
+JA3 `03117a8ed39ef02427ebbc39f121275c`, JA4
+`t13d1312h1_f57a46bbacb6_f50d94e863eb`).
+
+Measured locally (wreq-js 3.3.0, loopback capture,
+`tests/tls-fingerprint.test.mjs`):
+
+| Item | Official capture | Emulation |
+|---|---|---|
+| ALPN | `http/1.1` | match |
+| cipher set (13) | Go order (TLS 1.3 last) | same set; BoringSSL lists TLS 1.3 first |
+| extension order | 0,11,65281,23,18,5,10,13,**50**,16,43,51 | 0,11,65281,23,18,5,10,13,16,43,51,**45** |
+| supported_groups | includes 2 hybrid groups and P-521 | `X25519MLKEM768`/`X25519`/`P-256`/`P-384` only |
+| signature_algorithms | includes 0x0904–0x0906 (PSS-PSS) | BoringSSL does not support those three |
+| JA3 | `03117a8e…` | `85d41ad3…` (different) |
+| JA4 | `t13d1312h1_f57a46bbacb6_f50d94e863eb` | `t13d1312h1_f57a46bbacb6_0a5e7f90ff84` |
+
+Conclusion: `JA4_a` (protocol/version/SNI/cipher and extension counts/ALPN)
+and `JA4_b` (sorted cipher hash) match the official capture; `JA3` and
+`JA4_c` do not (`JA4_c` may change with the wreq/BoringSSL version; the test
+prints the measured value). **No byte-for-byte replay or equivalent
+fingerprint is claimed** — this is a best-effort optional layer. The
+measurement is an offline loopback ClientHello capture that asserts ALPN, the
+cipher set, the first eleven extensions, and the absence of GREASE, and it
+recomputes the capture's JA4 with the published algorithm to validate the
+measurement code.
+
+Parameters live in [client-shape.ts](src/protocol/client-shape.ts)
+(`AGY_TLS_PROFILE`, `buildAgyTlsEmulation`) and
+[wreq.ts](src/core/transport/wreq.ts) (optional module loading, per-proxy
+pool, `createTransport`); [http-client.ts](src/core/transport/http-client.ts)
+chooses the path per private request.
+
+Timeout ownership: the wreq path explicitly passes `timeout: 0` (no
+whole-request deadline); connect time is bound by `connectTimeout`, body
+stalls by `readTimeout`, and the header wait by `readTimeout` and the
+caller's signal together. The `requestTimeoutMs` total budget stays with the
+adapter deadline, so an over-budget stream keeps its delivered output and
+finishes normally (T-0001 A2) instead of surfacing a transport error. Both
+paths therefore share one budget semantics (REVIEW-001 R-001; the header
+wait is also bounded by `readTimeout`, REVIEW-002 R-009).
+
+Fallback: `wreq-js` sits in `optionalDependencies`; when it is missing, its
+native binding is unusable, or `createTransport` fails, the plugin logs once
+and falls back to the Node stack **permanently** (never silently, never
+retried per request). The range is pinned to `~3.3.0`: the
+`emulation.tlsOptions` field names are coupled to that minor, and a floating
+minor could be silently ignored and degrade the fingerprint (REVIEW-001
+R-002). OAuth token exchange and userinfo keep using Node `fetch`: the
+official CLI's OAuth client is a `Go-http-client` shape outside this layer.
+Proxy resolution is unchanged (§2.3); each wreq transport pools its own
+connections per proxy (same keying and cap of 4 as the undici dispatcher
+pool).
+
+As of 2026-11-22 there is no evidence of endpoint TLS fingerprint gating;
+this layer is preventive alignment based on the reference implementation and
+does not promise lower risk-control or ban probability.
 
 ## 3. Model catalog and routing
 
@@ -362,6 +454,7 @@ history degrades to the sentinel automatically.
 | maxImageBytes | 10MiB | per-image cap |
 | proxyUrl | '' | explicit proxy |
 | useSystemProxy | true | fall back to the Windows system proxy when no env/config |
+| tlsFingerprint | true | §2.4: optional wreq-js TLS fingerprint; falls back to Node automatically when missing or unusable |
 | logLevel / logDir / logMaxBytes / logMaxFiles | info / auto / 512KiB / 5 | §9 |
 | credentialFile | '' | file-fallback path override |
 | dumpRequestsTo | unset | request-dump diagnostic |
@@ -550,7 +643,7 @@ Offline verification (`npm run verify`: `typecheck:ts` + `typecheck:client` +
 - **Architecture & contract guards**: [architecture.test.mjs](tests/architecture.test.mjs) enforces the four-layer unidirectional boundaries and cycle freedom; [client-contract.test.mjs](tests/client-contract.test.mjs) verifies `client.js` load safety, `#agw-styles` deduplication, and 100% alignment with `rpc-contracts.ts`.
 - **End-to-end integration (local fake server)**: text, parallel same-name tool calls, 401 refresh replay, 404 disabled-reason diagnosis, 429 / pre-flight / in-stream 429 auto-failover with concurrent CAS, 503 capacity backoff recovery, in-stream error/empty response, multi-turn thinking-signature replay, and plugin unload releasing the OAuth callback port & RPC routes.
 
-CI: Node 22/24 × Ubuntu/Windows matrix running `typecheck`, `build`, `test:only`, archive validation, and clean-tree check.
+CI: Node 20/22/24 × Ubuntu/Windows matrix running `typecheck`, `build`, `test:only`, archive validation, and clean-tree check.
 Release: push a `v*` tag → identity validation → full verify → pack validation (rejecting `.npm-cache/`, `node_modules/`, `docs/refactoring/`) → SHA256 → GitHub Release.
 
 ### Maintenance Playbooks
@@ -567,7 +660,7 @@ Release: push a `v*` tag → identity validation → full verify → pack valida
 
 ### Verified Environment & Troubleshooting
 
-- **Verified environment**: Node.js `24.18.0` (Windows 11 offline suite; CI covers Ubuntu/Windows × Node 22/24); DSH target baseline `@deepseek-ai/dsh-llm@0.2.2-rc.5` / `@deepseek-ai/cordis@4.1.0`. Live Google upstream traffic and full DSH Desktop runtime flows require manual E2E checks inside DSH.
+- **Verified environment**: Node.js `24.18.0` (Windows 11 offline suite; CI covers Ubuntu/Windows × Node 20/22/24); DSH target baseline `@deepseek-ai/dsh-llm@0.2.2-rc.5` / `@deepseek-ai/cordis@4.1.0`. Live Google upstream traffic and full DSH Desktop runtime flows require manual E2E checks inside DSH.
 - **Troubleshooting (check redacted logs via `antigravity_gateway_log`)**:
   - `AUTH` / 401 replay failure: inspect `/agw status` and re-run `/agw login` or `/agw import`.
   - `MODEL_UNSUPPORTED` (404): model is plan-locked or not offered; inspect Settings → Models or `/agw models` for `reasonTitle`/`reasonDetail`.

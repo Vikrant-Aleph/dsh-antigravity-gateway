@@ -243,7 +243,7 @@ test('transport fallback sends the same selected model, effort, and payload', as
   const transport = new AgyTransport({
     useSystemProxy: false,
     async fetchImpl(url, init) {
-      requests.push({ url, body: init.body, authorization: init.headers.Authorization })
+      requests.push({ url, body: init.body, authorization: new Headers(init.headers).get('authorization') })
       if (new URL(url).origin === endpoints[0]) throw new Error('fixture connection error')
       return new Response(sseBody(TEXT_EVENTS), { headers: SSE_HEADERS })
     },

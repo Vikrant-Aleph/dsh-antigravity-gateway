@@ -39,6 +39,8 @@ export const Config = Schema.object({
   proxyUrl: Schema.string().default(''),
   /** Fall back to the Windows per-user proxy settings when config/env name none. */
   useSystemProxy: Schema.boolean().default(true),
+  /** Align the private-call TLS handshake with the official CLI when the optional wreq-js module is installed. */
+  tlsFingerprint: Schema.boolean().default(true),
   logLevel: Schema.string().default('info'),
   logDir: Schema.string().default(''),
   logMaxBytes: Schema.number().min(256).default(512 * 1024),

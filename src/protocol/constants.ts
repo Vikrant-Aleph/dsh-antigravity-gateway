@@ -66,11 +66,15 @@ export const PATH_AVAILABLE_MODELS = '/v1internal:fetchAvailableModels'
 export const PATH_QUOTA = '/v1internal:retrieveUserQuotaSummary'
 
 /**
- * CLI identity sent on content requests. Captured from agy CLI 1.5.8; the
- * change list number travels with that exact version.
+ * CLI identity sent on content requests: agy 1.5.19 consumer, matching the
+ * 2026-11-29 capture recorded in TECHNICAL.md §2.1; the change list was also
+ * found embedded in the official 1.5.19 Linux x64 release (static scan, binary
+ * not executed). The platform/arch segments come from the host at runtime.
+ * The change list travels with exactly this version; {@link buildCliUserAgent}
+ * drops it for any other version so an unpaired combination is never sent.
  */
-export const AGY_CLI_VERSION = '1.5.8'
-export const AGY_CLI_CHANGE_LIST = '1020628950'
+export const AGY_CLI_VERSION = '1.5.19'
+export const AGY_CLI_CHANGE_LIST = '1031513713'
 
 function normalizePlatform(platform: NodeJS.Platform): string {
   return platform === 'win32' ? 'windows' : platform || 'unknown'

@@ -41,6 +41,9 @@ jobs:
       - name: Build
         run: npm run build
       - name: Offline tests (no live Google calls)
+        env:
+          # One job proves the optional wreq TLS path instead of skipping it (REVIEW-001 R-007).
+          EXPECT_WREQ: ${{ matrix.os == 'ubuntu-latest' && matrix.node == '24' && '1' || '0' }}
         run: npm run test:only
       - name: Verify packed archive contents (no secrets or dev caches)
         if: matrix.os == 'ubuntu-latest'
