@@ -48,9 +48,11 @@
 
 ## 5. 集成与发布状态
 
-- 候选仍是**未提交**的工作区改动；未 `git add`、未提交、未合并、未切换分支、未创建 Release、未推送、未发布到 registry。
-- 生产验证未执行；本文档不构成发布许可。
-- 工作区外不能自动获得该候选；交接需先核对上述指纹。
+- 2026-11-29：候选已提交并推送到 `main`（`5febb87` 配额、`0b36a46` 稳定性、`8847b58` v0.2.1、`b71fad0` 任务记录）。
+- 首轮 CI 在 Node 20/22 失败：Node 20 不展开 `tests/*.test.mjs` 的 glob；Node 22 有两个等待用例因 `AbortSignal.timeout` 的计时器不保活而报“pending”。修复（引用计时器 `createDeadline` + 测试发现改为 `node --test`）后推送 `96f0084`，CI 矩阵 6/6 通过。
+- 因此 **v0.2.1 被 v0.2.2 取代**：`v0.2.1` 的 Release 仍在（不删除历史），`v0.2.2` 针对同一候选修复 Node 20/22 兼容后发布，`CHANGELOG` 已注明。
+- 发布的 `v0.2.2` 归档已下载复核：141 项、SHA-256 `7b06df0b…` 与 `SHA256SUMS` 一致，`package.json` 版本 `0.2.2`，包内不含 `tests/`、`docs/tasks/`，包含 `lib/shared/guards.js` 的 `createDeadline`。
+- 未执行：Google 上游实测、真实 GUI 交互与主题验证。
 
 ## 6. 归档说明
 
