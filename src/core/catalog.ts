@@ -29,7 +29,7 @@ import {
 import { MODEL_DEFINITIONS, normalizeModelId, type ModelDefinition } from '../protocol/models.js'
 import { GatewayError, isGatewayError } from '../shared/errors.js'
 import { writeFileAtomicSync } from '../shared/fs-atomic.js'
-import { isRecord, raceWithAbort } from '../shared/guards.js'
+import { isRecord, raceWithAbort, createDeadline } from '../shared/guards.js'
 import type { AccountSummary } from '../shared/rpc-contracts.js'
 import type { AuthManager } from './auth.js'
 import type { GatewayLogger } from './logger.js'
@@ -421,11 +421,12 @@ export class ModelCatalog {
     }
 
     const startedBudget = Date.now()
+    const credentialDeadline = createDeadline(this.probeTotalBudgetMs)
     let credential
     try {
       // The caller's whole wait is bounded; cancelling this waiter detaches from
       // the shared token refresh instead of aborting it for everyone.
-      credential = await this.auth.getCredential(AbortSignal.timeout(this.probeTotalBudgetMs))
+      credential = await this.auth.getCredential(credentialDeadline.signal)
     } catch (error) {
       if (isGatewayError(error) && (error.code === 'ABORTED' || error.code === 'TIMEOUT')) {
         // A cold credential that cannot arrive in time degrades like a transport
@@ -438,6 +439,8 @@ export class ModelCatalog {
         this.lastAccountKey = preKey
       }
       throw error
+    } finally {
+      credentialDeadline.dispose()
     }
     if (!credential) throw new GatewayError('Antigravity login is required before model discovery', 'AUTH')
     if (!credential.accessToken) throw new GatewayError('The stored credential has no usable access token', 'INVALID_CREDENTIAL')
@@ -463,18 +466,22 @@ export class ModelCatalog {
       if (includeTierAndQuota) {
         // Whatever the credential wait already consumed comes out of the budget.
         const remainingBudget = Math.max(1_000, this.probeTotalBudgetMs - (Date.now() - startedBudget))
-        const tierSignal = AbortSignal.timeout(remainingBudget)
-        const [probedParsed, fetchedTier, fetchedQuota] = await Promise.all([
-          this.probeAvailableModels(credential.accessToken, credential.projectId, undefined, remainingBudget),
-          typeof this.auth.getAccountTier === 'function'
-            ? this.auth.getAccountTier(tierSignal, force).catch(() => undefined)
-            : Promise.resolve(undefined),
-          this.probeQuotaSummary(credential.accessToken, credential.projectId, undefined, remainingBudget).catch(() => []),
-        ])
-        parsed = probedParsed
-        if (fetchedTier !== undefined) tier = fetchedTier
-        if (fetchedQuota.length > 0) quotaGroups = fetchedQuota
-        fullReport = true
+        const tierDeadline = createDeadline(remainingBudget)
+        try {
+          const [probedParsed, fetchedTier, fetchedQuota] = await Promise.all([
+            this.probeAvailableModels(credential.accessToken, credential.projectId, undefined, remainingBudget),
+            typeof this.auth.getAccountTier === 'function'
+              ? this.auth.getAccountTier(tierDeadline.signal, force).catch(() => undefined)
+              : Promise.resolve(undefined),
+            this.probeQuotaSummary(credential.accessToken, credential.projectId, undefined, remainingBudget).catch(() => []),
+          ])
+          parsed = probedParsed
+          if (fetchedTier !== undefined) tier = fetchedTier
+          if (fetchedQuota.length > 0) quotaGroups = fetchedQuota
+          fullReport = true
+        } finally {
+          tierDeadline.dispose()
+        }
       } else {
         parsed = await this.probeAvailableModels(
           credential.accessToken,

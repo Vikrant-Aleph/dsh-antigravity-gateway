@@ -8,6 +8,12 @@ Release notes on GitHub are extracted from the matching section below.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-11-29
+
+### Fixed
+
+- Restored Node 20 and 22 support: `npm run test:only` now uses the runner's own discovery instead of a shell-expanded glob (Node 20 does not expand it), and every bounded wait uses a referenced timer (`createDeadline`) instead of `AbortSignal.timeout`, whose unref'd timer could leave a caller reported as never settling. Both affected the CI matrix; 0.2.1 is superseded.
+
 ## [0.2.1] - 2026-11-29
 
 ### Added

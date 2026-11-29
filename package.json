@@ -1,6 +1,6 @@
 {
   "name": "dsh-antigravity-gateway",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Use Google Antigravity models in DeepSeek Harness through the Antigravity client wire protocol, with a per-account live model catalog, self-contained OAuth login, a settings page, and bounded diagnostic logs. No Antigravity installation required.",
   "type": "module",
   "main": "lib/index.js",
@@ -30,7 +30,7 @@
     "typecheck:ts": "tsc -p tsconfig.json --noEmit",
     "typecheck:client": "tsc -p tsconfig.client.json --noEmit",
     "typecheck": "npm run typecheck:ts && npm run typecheck:client",
-    "test:only": "node --test \"tests/*.test.mjs\"",
+    "test:only": "node --test",
     "test": "npm run build && npm run test:only",
     "verify": "npm run typecheck && npm test",
     "prepack": "npm run build",

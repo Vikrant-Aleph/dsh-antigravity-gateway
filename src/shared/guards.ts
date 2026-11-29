@@ -35,6 +35,35 @@ export function boundedInteger(value: number, min: number, max: number, field: s
 }
 
 /**
+ * A deadline signal backed by a referenced timer.
+ *
+ * `AbortSignal.timeout()` uses an unref'd timer, so a pending caller can be
+ * reported as never settling when nothing else keeps the loop alive (bundlers,
+ * tests, or a host with no other handles). This keeps the wait observable and
+ * aborts with the given reason; pass a parent signal to link cancellation.
+ */
+export function createDeadline(
+  ms: number,
+  options: { signal?: AbortSignal; reason?: unknown } = {},
+): { signal: AbortSignal; dispose(): void } {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(options.reason ?? new GatewayError('The operation exceeded its deadline', 'TIMEOUT')), ms)
+  const parent = options.signal
+  const onAbort = (): void => controller.abort(parent?.reason)
+  if (parent) {
+    if (parent.aborted) controller.abort(parent.reason)
+    else parent.addEventListener('abort', onAbort, { once: true })
+  }
+  return {
+    signal: controller.signal,
+    dispose(): void {
+      clearTimeout(timer)
+      parent?.removeEventListener('abort', onAbort)
+    },
+  }
+}
+
+/**
  * Race a shared promise against one caller's AbortSignal without aborting the
  * underlying work for other concurrent waiters.
  */

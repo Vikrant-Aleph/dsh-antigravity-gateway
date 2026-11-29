@@ -17,6 +17,7 @@ import {
   OAUTH_CALLBACK_PATH,
 } from '../protocol/constants.js'
 import { GatewayError } from '../shared/errors.js'
+import { createDeadline } from '../shared/guards.js'
 import type { FetchLike } from './transport/index.js'
 import { readBoundedText } from './transport/index.js'
 
@@ -112,50 +113,49 @@ function parseTokenBody(value: unknown, startedAt: number): TokenResponse {
   }
 }
 
-/** Bound the whole token exchange (headers and body) so a stalled body cannot hang login. */
-function withBodyDeadline(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(30_000)
-  if (!signal) return timeout
-  return AbortSignal.any([signal, timeout])
-}
-
 async function postTokenForm(fetchImpl: FetchLike, form: Record<string, string>, signal?: AbortSignal): Promise<TokenResponse> {
   const startedAt = Date.now()
-  const bounded = withBodyDeadline(signal)
-  let response: Response
+  // Bound the whole exchange (headers and body) so a stalled body cannot hang login.
+  const deadline = createDeadline(30_000, { signal })
+  const bounded = deadline.signal
   try {
-    response = await fetchImpl(GOOGLE_TOKEN_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams(form).toString(),
-      signal: bounded,
-    })
-  } catch (error) {
-    throw new GatewayError('Google token endpoint unreachable', 'TRANSPORT', { cause: error })
-  }
-  // Bound the token body: a hostile or broken endpoint must not stream forever.
-  const text = await readBoundedText(response, 64 * 1024, bounded).catch(() => '')
-  if (!response.ok) {
-    let code = 'AUTH'
+    let response: Response
     try {
-      const parsed: unknown = JSON.parse(text)
-      const errorValue = (parsed as Record<string, unknown>)?.error
-      if (errorValue === 'invalid_grant') code = 'INVALID_CREDENTIAL'
-    } catch {
-      // Non-JSON error body.
+      response = await fetchImpl(GOOGLE_TOKEN_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(form).toString(),
+        signal: bounded,
+      })
+    } catch (error) {
+      throw new GatewayError('Google token endpoint unreachable', 'TRANSPORT', { cause: error })
     }
-    throw new GatewayError(`Google token request failed (${response.status})`, code as GatewayError['code'], {
-      status: response.status,
-      detail: text.slice(0, 300),
-    })
+    // Bound the token body: a hostile or broken endpoint must not stream forever.
+    const text = await readBoundedText(response, 64 * 1024, bounded).catch(() => '')
+    if (!response.ok) {
+      let code = 'AUTH'
+      try {
+        const parsed: unknown = JSON.parse(text)
+        const errorValue = (parsed as Record<string, unknown>)?.error
+        if (errorValue === 'invalid_grant') code = 'INVALID_CREDENTIAL'
+      } catch {
+        // Non-JSON error body.
+      }
+      throw new GatewayError(`Google token request failed (${response.status})`, code as GatewayError['code'], {
+        status: response.status,
+        detail: text.slice(0, 300),
+      })
+    }
+    let value: unknown
+    try {
+      value = JSON.parse(text)
+    } catch {
+      throw new GatewayError('Google token response was not JSON', 'INVALID_RESPONSE')
+    }
+    return parseTokenBody(value, startedAt)
+  } finally {
+    deadline.dispose()
   }
-  let value: unknown
-  try {
-    value = JSON.parse(text)
-  } catch {
-    throw new GatewayError('Google token response was not JSON', 'INVALID_RESPONSE')
-  }
-  return parseTokenBody(value, startedAt)
 }
 
 /** Exchange an authorization code (with PKCE verifier) for tokens. */

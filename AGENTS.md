@@ -41,7 +41,7 @@ npm ci                                        # 按锁文件安装依赖
 npm run typecheck                             # 检查 src/**/*.ts 与 client.js
 npm run build                                 # 清理 lib/ 并编译 TypeScript
 npm test                                      # 先 build 再跑全部离线测试（绝不请求 Google）
-npm run test:only                             # 仅运行 tests/*.test.mjs（须确保 lib/ 已最新）
+npm run test:only                             # 仅运行 tests/ 下的离线用例（须确保 lib/ 已最新）
 npm run verify                                # 推荐提交前全量门禁：typecheck + build + test:only
 npm run pack:local                            # 构建并打包本地 .tgz（测试完记得清理临时 .tgz）
 node scripts/release-check.mjs --tag v0.2.0   # 校验包版本、CHANGELOG、README 与打包白名单

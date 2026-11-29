@@ -15,7 +15,7 @@ import {
 } from '../protocol/constants.js'
 import { extractProjectId, parseAccountTier, type AccountTierInfo, type TierSummary } from '../protocol/catalog-parser.js'
 import { GatewayError } from '../shared/errors.js'
-import { isRecord, raceWithAbort } from '../shared/guards.js'
+import { isRecord, raceWithAbort, createDeadline } from '../shared/guards.js'
 import type { AccountSummary } from '../shared/rpc-contracts.js'
 import type { GatewayLogger } from './logger.js'
 import { noopLogger } from './logger.js'
@@ -526,8 +526,9 @@ export class AuthManager {
   }
 
   private async fetchEmail(accessToken: string, signal?: AbortSignal): Promise<string | undefined> {
+    const deadline = createDeadline(15_000, signal ? { signal } : {})
     try {
-      const bounded = signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)
+      const bounded = deadline.signal
       const response = await this.plainFetch(GOOGLE_USERINFO_ENDPOINT, {
         headers: { Authorization: `Bearer ${accessToken}` },
         signal: bounded,
@@ -538,6 +539,8 @@ export class AuthManager {
       return typeof value.email === 'string' ? value.email : undefined
     } catch {
       return undefined
+    } finally {
+      deadline.dispose()
     }
   }
 }
