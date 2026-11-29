@@ -5,5 +5,6 @@
 | ID | 任务与入口 |
 |---|---|
 | T-0001 | [维护性与稳定性专项](T-0001-maintainability/TASK.md) — `ARCHIVED` 2026-11-29，已发布 v0.2.2 |
+| T-0002 | [网络协议行为与客户端指纹伪装](T-0002-client-impersonation/TASK.md) — `COMMITTED` 2026-11-30（本地 `c02742f`，未推送）；审查 [REVIEW-001](T-0002-client-impersonation/REVIEW-001.md) → [REVIEW-002](T-0002-client-impersonation/REVIEW-002.md) 通过，处置 [FIXES](T-0002-client-impersonation/FIXES.md) |
 
 历史记录：[四层架构验收](../refactoring/REPORT.md)、[5h 恒定额度与自动轮切默认关闭（用户确认完成，原址归档）](../../TASK.md)、[多账号/额度规格](../features/quota-multi-account/SPEC.md)。这些不是本索引任务的实施授权。未提交记录不会跨工作区自动共享。
