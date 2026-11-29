@@ -1,6 +1,6 @@
 # T-0002 · 网络协议行为与客户端指纹伪装
 
-- **状态**：`COMMITTED`（2026-11-30，本地提交 `c02742f`，**未推送**、未发布）。Round 1 审查 [REVIEW-001.md](REVIEW-001.md)（有条件通过）→ 处置 [FIXES.md](FIXES.md) → Round 2 复审 [REVIEW-002.md](REVIEW-002.md)（**通过**）。本任务不改变版本号。
+- **状态**：`ARCHIVED`（2026-11-30，维护者确认剩余未验证项可接受后同意归档）。本地提交 `c02742f`（实现，20 文件）+ `2201400`（记录，7 文件），**未推送**、未发布、未改版本号。Round 1 [REVIEW-001.md](REVIEW-001.md)（有条件通过）→ [FIXES.md](FIXES.md) → Round 2 [REVIEW-002.md](REVIEW-002.md)（**通过**）。
 - **需求来源**：维护者 2026-11-30 直接请求——为插件加入网络协议行为与指纹伪装，尽量贴近真实 Antigravity 客户端；TLS 指纹可尝试 `wreq-js`；伪装能力要作为宣传点写进 README。参考 [StraviaPlatform 的 Antigravity 接入](https://github.com/Stravia-AI/StraviaPlatform)。
 - **工作区边界**：`D:\project\dsh-antigravity-gateway`（`main`，基线 `e6948e2`）。未提交改动只在本地工作区，不跨 worktree/分支共享。
 - **实施报告**：[IMPLEMENTATION-001.md](IMPLEMENTATION-001.md)；进度与验证：[PROGRESS.md](PROGRESS.md)。
@@ -40,3 +40,9 @@
 ## 验证门禁
 
 见 [IMPLEMENTATION-001.md](IMPLEMENTATION-001.md) 的"验证结果"一节：`npm run typecheck`、`npm run build`、`npm run test:only`（237 通过 / 0 失败），以及本机 loopback ClientHello 与原始请求头实测。
+
+## 归档说明
+
+- **归档理由**：维护者 2026-11-30 确认剩余未验证项可接受——UA 1.5.19 对本账号目录的影响、真实 HTTP CONNECT 代理端到端、CI 实跑（含 `EXPECT_WREQ=1`）、DSH Desktop 安装 tgz 时可选依赖的行为。这些项目不阻断本次交付，已记录在 [PROGRESS.md](PROGRESS.md) 与 [REVIEW-002.md](REVIEW-002.md) §6。
+- **归档后**：本目录冻结，不再续写；新需求（如跟进官方 1.5.20 UA、真实账号目录实测、代理端到端）按 [任务索引](../INDEX.md) 另立任务。
+- **未推送边界**：本地 `main` 领先 `origin/main` 两个提交；推送、合并、发布均未执行，需维护者另行授权。
