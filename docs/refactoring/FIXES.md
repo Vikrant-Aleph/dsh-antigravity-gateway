@@ -4,8 +4,27 @@
 > - 第一轮（架构重构验收）：`REVIEW_ROUND2`（基准 `@ e7fceeb` / 复审 `@ b428f8a`，归档于历史提交 `13b365a`）
 > - 第二轮（新功能全面验收）：历史记录（基准 `@ 1c93221` / `FIX-010`~`FIX-015`）
 > - 第三轮（`v0.2.0` 全量发布前独立验收）：[REVIEW.md](REVIEW.md)（基准 `main @ 3bc93a1`）
+> - 第四轮（`0228d1a` 工作区局部优化独立审查）：[REVIEW-01.md](REVIEW-01.md)（Round 2 已复审通过，Round 3 新增 `R2-001`）
 > **修复分支**：`main`
-> **原则**：逐项实证核实，保留原始审查报告不改动；每项修复均配套离线回归测试或可复现验证证据。
+> **原则**：逐项实证核实，保留原始审查报告不改动；每项修复均配套离线回归测试或可复现验证证据；本轮新修复项严格标注为「已修复待复审」，交由独立复审最终确认。
+
+---
+
+## 第五轮：`REVIEW-01` Round 3（`auto-switch` 开关增量审查）台账（`R2-001`）
+
+| 审查 ID | 原严重度 | 核实结论 | 实际优先级 | 证据与根因 | 拟处理与实际修复方式 | 验收标准与验证证据 | 状态 | 负责人 / 授权 |
+|---|---|---|---|---|---|---|---|---|
+| **R2-001** | `P3` | **已核实为真** | **P3** | [tests/client-contract.test.mjs:454-462](../../tests/client-contract.test.mjs#L454-L462) 仅断言了 `auto-switch` `true → false` 成功路径，缺少 RPC 失败时的错误提示/状态回滚与 `false → true` 回切契约覆盖。 | 在 `tests/client-contract.test.mjs` 的 `fakeRpc` 增加一次性失败开关，补充：<br>1）`auto-switch` 返回 `bad-request` 时渲染错误提示并在 `load(true)` 后维持后端真实 `aria-checked=false`；<br>2）`false → true` 点击发送 `{ enabled: true }` 并恢复 `aria-checked=true`。 | `tests/client-contract.test.mjs` 与 `npm run verify`（161/161）全部通过。 | **已修复待复审** | `lead`（测试补全在现有授权范围内） |
+
+---
+
+## 第四轮：`REVIEW-01` 工作区局部修改独立审查台账（`R1-001` ~ `R1-003`）
+
+| 审查 ID | 原严重度 | 核实结论 | 实际优先级 | 证据与根因 | 拟处理与实际修复方式 | 验收标准与验证证据 | 状态 | 负责人 / 授权 |
+|---|---|---|---|---|---|---|---|---|
+| **R1-001** | `P1` | **已核实为真** | **P1** | [src/core/catalog.ts:58, 555-595](../../src/core/catalog.ts#L58) 原按单端点 `10_000ms` 串联尝试 2 个端点（合计 `20_000ms`），而 [client.js:643](../../client.js#L643) 仅等待 `15_000ms`，导致双端点卡顿时前端提前 `TIMEOUT` 并丢弃后端 `offlineReport`。 | 1）在 `src/core/catalog.ts` 导出并收敛 `DEFAULT_PROBE_TIMEOUT_MS = 6_000` 与 `DEFAULT_PROBE_TOTAL_BUDGET_MS = 14_000`，在 `probeAvailableModels` / `probeQuotaSummary` 内强制按剩余总预算截断，并使 `getAccountTier` 共用 `probeTotalBudgetMs`；<br>2）在 `client.js` 抽取 `MODELS_RPC_TIMEOUT_MS = 25_000`（严格大于后端 `14s` 总预算）；<br>3）在 `tests/catalog.test.mjs` 与 `tests/client-contract.test.mjs` 补充预算关系与超时兜底断言。 | `npm run verify`（160/160）通过；`MODELS_RPC_TIMEOUT_MS (25000) > DEFAULT_PROBE_TOTAL_BUDGET_MS (14000)`，`probeTimeoutMs: 40` 在 `<100ms` 内干净回退 `fallback-snapshot`。 | **已修复待复审** | `lead`（常规修补在现有授权范围内） |
+| **R1-002** | `P2` | **已核实为真** | **P2** | `tests/catalog.test.mjs` 与 `tests/client-contract.test.mjs` 新增测试后总测试数变为 `160`，而 `README.md`、`README.us.md`、`TECHNICAL.md`、`TECHNICAL.us.md` 仍写 `158`；同时需将本次工作区增量记录在 `CHANGELOG.md` `## [Unreleased]` 而保持已发布的 `## [0.2.0]`（当时为 `158`）原样不变。 | 更新 `README.md`、`README.us.md`、`TECHNICAL.md`、`TECHNICAL.us.md` 测试计数（现已同步至 `161`），并在 `CHANGELOG.md` `## [Unreleased]` 准确记录增量变更。 | 已由 [REVIEW-01.md](REVIEW-01.md) Round 2 独立复审确认通过。 | `VERIFIED` | [REVIEW-01.md](REVIEW-01.md) Round 2 |
+| **R1-003** | `P3` | **已核实为真** | **P3** | `client.js` 新增的 `requestTimedOut` 提示分支、15 秒新鲜度缓存跳过、以及 `AccountPanel`/`ModelsPanel` 在非 `AUTH`/非 `loopback-required` 临时失败时保留旧 `status`/`report` 的逻辑缺少自动化契约单测。 | 在 `tests/client-contract.test.mjs` 为 `loadClientModule` 增加可注入 `setTimeoutImpl`/`clearTimeoutImpl` 钩子，补充：<br>1）`MODELS_RPC_TIMEOUT_MS` 触发时 `ModelsPanel` 渲染 `requestTimedOut` 且解锁按钮；<br>2）15s 内复进 `ModelsPanel` 跳过重复 `models` RPC（`calls === 1`）；<br>3）`AccountPanel` / `ModelsPanel` 遭遇临时 `TRANSPORT` 错误时保留原缓存内容并显示告警。 | 已由 [REVIEW-01.md](REVIEW-01.md) Round 2 独立复审确认通过。 | `VERIFIED` | [REVIEW-01.md](REVIEW-01.md) Round 2 |
 
 ---
 
