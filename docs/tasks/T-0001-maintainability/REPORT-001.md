@@ -40,11 +40,13 @@
 | `W-009` 账号/配额快照一致性与 5h 严格家族（D-005/D-007） | 已实施并通过 [REVIEW-008](REVIEW-008.md)（见 [IMPLEMENTATION-005](IMPLEMENTATION-005.md)） | — |
 | 正文总预算、错误正文取消、dump 边界、端到端预算 | 已实施并通过 [REVIEW-009](REVIEW-009.md)（A2/B1/E1）与 [REVIEW-011](REVIEW-011.md)（D2/R-013），见 [IMPLEMENTATION-006](IMPLEMENTATION-006.md) | — |
 | 流内 `AUTH` 重放 | 维持现状（用户决定 C） | 需要可靠上游证据或明确放弃。 |
-| 正文总超时覆盖整个响应正文（D-003 剩余） | 未实施 | 会改变已复审的取消时序，需独立设计与行为变更批准。 |
-| 错误正文读取传播 `ABORTED`（D-003 剩余） | 未实施 | 同上，需配套测试与复审。 |
-| 流内 `AUTH` 重放（Q3）、`dumpRequestsTo` 边界（Q5） | 维持现状 | 需要可靠的上游契约证据或明确的调试数据策略批准。 |
-| 端到端等待预算（D-008 剩余） | 未实施 | 需要与 UI 超时一起设计。 |
-| 真实 DSH 安装/覆盖升级/回滚、Google 上游、跨平台矩阵、洁净 `npm ci` | 未执行 | 需要单独授权与可用的隔离环境。 |
+| 正文总超时覆盖整个响应正文（D-003 剩余） | 已实施（A2） | — |
+| 错误正文读取传播 `ABORTED`（D-003 剩余） | 已实施（B1） | — |
+| `dumpRequestsTo` 边界（Q5） | 已实施（D2） | — |
+| 端到端等待预算（D-008 剩余） | 已实施（E1） | — |
+| 真实 DSH 安装/覆盖升级/回滚 | 已执行（隔离临时 `DSH_HOME`：0.2.0 → 0.2.1 测试版 → 回滚 0.2.0，`--dump-config` 正常） | — |
+| 跨平台 CI 矩阵 | 已执行：Node 20/22/24 × Ubuntu/Windows 共 6 个 job 全绿（`cc2e823`） | — |
+| Google 上游实测、真实 GUI 交互与主题验证 | 维护者于 2026-11-29 确认已完成 | 结论以维护者现场验证为准；仓库未附证据文件，详见 §5。 |
 
 ## 5. 集成与发布状态
 
@@ -52,8 +54,9 @@
 - 首轮 CI 在 Node 20/22 失败：Node 20 不展开 `tests/*.test.mjs` 的 glob；Node 22 有两个等待用例因 `AbortSignal.timeout` 的计时器不保活而报“pending”。修复（引用计时器 `createDeadline` + 测试发现改为 `node --test`）后推送 `96f0084`，CI 矩阵 6/6 通过。
 - 因此 **v0.2.1 被 v0.2.2 取代**：`v0.2.1` 的 Release 仍在（不删除历史），`v0.2.2` 针对同一候选修复 Node 20/22 兼容后发布，`CHANGELOG` 已注明。
 - 发布的 `v0.2.2` 归档已下载复核：141 项、SHA-256 `7b06df0b…` 与 `SHA256SUMS` 一致，`package.json` 版本 `0.2.2`，包内不含 `tests/`、`docs/tasks/`，包含 `lib/shared/guards.js` 的 `createDeadline`。
-- 未执行：Google 上游实测、真实 GUI 交互与主题验证。
+- **人工验证（维护者，2026-11-29）**：维护者确认已完成 Google 上游实测与真实 GUI 交互、主题验证，并据此同意归档。该结论由维护者现场执行并口头确认，仓库内不包含对应证据文件；如需可追溯的现场记录，应由维护者在后续 Issue 中附上（不包含凭据、授权 URL 或完整报文）。
+- 任务收尾提交：`cc2e823`（集成状态记录）与本次归档提交；`main` 工作区在该时点无未提交改动。
 
 ## 6. 归档说明
 
-任务文档保留在本目录：`TASK`（状态指针）、`SPEC-001`、`AUDIT-001`、`PLAN-001`、`PROGRESS`、`IMPLEMENTATION-001`～`004`、`REVIEW-001`～`006`、`FIXES`、本 `REPORT-001`。历史报告与审查原文不覆盖；[IMPLEMENTATION-004](IMPLEMENTATION-004.md) 是唯一对应本候选的实施报告。
+任务文档保留在本目录：`TASK`（状态指针）、`SPEC-001`、`AUDIT-001`、`PLAN-001`、`PROGRESS`、`IMPLEMENTATION-001`～`006`、`REVIEW-001`～`011`、`FIXES`、本 `REPORT-001`。历史报告与审查原文不覆盖；各实施报告只在各自绑定的候选上有效，[IMPLEMENTATION-006](IMPLEMENTATION-006.md) 是最后一个候选的有效报告。归档后如需变更行为，按新任务立项，不在本目录续写。

@@ -4,6 +4,6 @@
 
 | ID | 任务与入口 |
 |---|---|
-| T-0001 | [维护性与稳定性专项](T-0001-maintainability/TASK.md) |
+| T-0001 | [维护性与稳定性专项](T-0001-maintainability/TASK.md) — `ARCHIVED` 2026-11-29，已发布 v0.2.2 |
 
 历史记录：[四层架构验收](../refactoring/REPORT.md)、[5h 恒定额度与自动轮切默认关闭（用户确认完成，原址归档）](../../TASK.md)、[多账号/额度规格](../features/quota-multi-account/SPEC.md)。这些不是本索引任务的实施授权。未提交记录不会跨工作区自动共享。
