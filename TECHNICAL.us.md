@@ -357,7 +357,7 @@ history degrades to the sentinel automatically.
 | catalogTtlMs | 30000 | live catalog cache |
 | extraModels | [] | pinned ids always advertised |
 | promptCompatibility | true | §4.4 |
-| autoSwitchAccount | true | auto-switch account on quota exhaustion keeping selected model |
+| autoSwitchAccount | false | auto-switch account on quota exhaustion keeping selected model (default false; rotation may risk bans) |
 | imageInput | true | image input |
 | maxImageBytes | 10MiB | per-image cap |
 | proxyUrl | '' | explicit proxy |
@@ -392,11 +392,14 @@ from `connection.rpc`; one page registers into the `settings.section` slot
 (id `antigravity-gateway`, order 31) with three tabs:
 
 - **Account**: top action bar, active account spotlight card (avatar, email,
-  project, tier, token expiry, storage backend), and signed-in accounts
-  roster (add/import additional accounts, switch active, remove individual,
-  and show `autoSwitchAccount` status); while a sign-in is pending it polls
-  status every 2s so the card flips automatically when the browser callback
-  completes; the pending box shows the authorization link (manual fallback).
+  project, tier, token expiry, storage backend), an interactive **Auto-switch on
+  quota exhaustion** toggle switch (`auto-switch` RPC taking effect immediately
+  and persisting atomically to `preferences.json` beside the credential file,
+  defaulting to `false` with an account-ban risk notice before first UI toggle), and signed-in accounts roster
+  (add/import additional accounts, switch active, remove individual); while a
+  sign-in is pending it polls status every 2s so the card flips automatically
+  when the browser callback completes; the pending box shows the authorization
+  link (manual fallback).
 - **Models**: a one-click "Check availability" probe (`force: true`) showing
   the report source (live / cached / unverified snapshot), active account and
   tier, two-pool quota cards (bold `5h` / `weekly` labels, prominent
@@ -407,11 +410,18 @@ from `connection.rpc`; one page registers into the `settings.section` slot
 In addition, an isolated soft-inject `ctx.inject(['slots', 'modelDirectories'], ...)`
 registers `ComposerQuotaBadge` into `conversation.input.right` (`order: 10`,
 immediately to the left of the model selector):
-- Renders borderless aligned text (`5h | 87%`, falling back to `quota | XX%`
-  when no 5h group applies) only while an owned provider model is selected;
-  polls every 60s, reacts to `llm/models-updated`, supports click-to-force-refresh,
-  and clears stale state to `5h | --` immediately on full logout or `AUTH`
-  failure.
+- Renders borderless aligned `5h` text (`5h | 87%`) only while an owned provider
+  model is selected. It reads strictly the `5h` bucket of the **matching model
+  family's** quota group: it is never clamped by weekly/model values, never
+  borrows another family's bucket or a lone unlabelled pool, and shows
+  `5h | --` when no family bucket matches. It polls every 60s, reacts to
+  `llm/models-updated`, supports click-to-force-refresh, and clears stale state
+  to `5h | --` immediately on full logout or `AUTH` failure.
+- Shared quota state is published **per account epoch**: switching accounts,
+  logout, import, or a forced refresh advances the epoch, so responses from an
+  older epoch are dropped, and a response whose `activeAccount.id` differs from
+  the current active account is not shown. Settings and the composer therefore
+  always display the **current** account's data.
 - Hovering or focusing opens a `ReactDOM.createPortal(..., document.body)`
   popover displaying the active account and both quota pool groups (`5h` /
   `weekly` bars and reset countdowns), dismissible with mouse-out, blur, or
@@ -423,7 +433,7 @@ theme tokens and are removed on unmount.
 
 On the Host, `AccountService` is the single implementation shared by
 commands and UI; RPC routes
-`/api/antigravity-gateway-account/{status,login,cancel,logout,import,models,switch}`
+`/api/antigravity-gateway-account/{status,login,cancel,logout,import,models,switch,auto-switch}`
 reuse the log RPC envelope protocol. **Loopback guard** (same policy as
 dsh-antigravity-auth): enabled when no WebServer exists (local-only
 composition) or it is explicitly bound to `127.0.0.1`; on any other bind the
@@ -441,12 +451,16 @@ port), keeping browser, Google, and the token exchange in agreement.
 |---|---|---|
 | Not signed in | AUTH | hint /agw login or /agw import |
 | 401/403 (nothing emitted yet) | AUTH | force one refresh and replay; then surface |
-| 429 / pre-flight exhausted / pre-emit stream 429 | RATE_LIMIT | When `autoSwitchAccount` is true and nothing was emitted yet, cools down current account and CAS-switches to the best eligible backup account keeping `model` and `reasoningEffort`; once all accounts are exhausted, parses Retry-After (seconds/HTTP-date, capped 1h) and surfaces `RATE_LIMIT` |
+| 429 / pre-flight exhausted / pre-emit stream 429 | RATE_LIMIT | The preference is read when failover is decided (turning it off mid-stream stops rotation); with nothing emitted yet, cools down current account and CAS-switches to the best eligible backup account keeping `model` and `reasoningEffort`; a rejected CAS with an unchanged active account abandons the switch instead of overriding a concurrent manual switch; once all accounts are exhausted, parses Retry-After (seconds/HTTP-date, capped 1h) and surfaces `RATE_LIMIT` |
 | 400 + overflow wording | CONTEXT_WINDOW_EXCEEDED | triggers DSH compaction path |
 | 503 + capacity wording | SERVER | backoff retry ≤2 (1.5s/3s, cap 8s) while nothing emitted |
 | 404 (plan-locked model) | MODEL_UNSUPPORTED | probes/refreshes live availability and surfaces the upstream reason |
 | Other 4xx/5xx | HTTP_<n> / SERVER | classified directly |
 | Connect/TLS/timeout | TRANSPORT / TIMEOUT | one endpoint fallback |
+| Body exceeds the total attempt budget | — | keeps the blocks already delivered and finishes normally with `finish.kind = max-tokens`; with no output it still surfaces TIMEOUT |
+| Cancel while reading an error body | ABORTED | cancellation wins over the provider error class (401/429 no longer overrides it) |
+| Stream read failure (not an idle stall) | TRANSPORT | no longer misreported as TIMEOUT |
+| SSE `[DONE]` | — | treated as the stream terminator |
 | In-stream error event | mapped by status | terminal finish(error) |
 | Empty response | EMPTY_RESPONSE | retryable code |
 | Abort | ABORTED | terminal finish(aborted) |
@@ -473,9 +487,21 @@ CANCELLED→ABORTED; the rest pass through unchanged.
   fallback when `/userinfo` is unavailable.
 - The credentials service resolves lazily per operation (activation order does
   not matter); when the service exists but holds no record, the file mirror
-  is read and migrated into the service. Every Host boot finds the grant
-  whether or not the credentials service is ready, so restarts never lose
+  is read and migrated into the service only while that slot is still empty, so
+  a concurrently created record is never overwritten. Every Host boot finds the
+  grant whether or not the credentials service is ready, so restarts never lose
   the sign-in.
+- Two-backend consistency: the file mirror lands first, then the host service.
+  If the service write fails, the stale service record is deleted so the mirror
+  becomes authoritative (the next read migrates it back); when neither backend
+  can converge the store throws `TRANSPORT` instead of reporting success.
+  Deletion verifies the service record actually disappeared, restores the mirror
+  when it did not, and reports an unconfirmed sign-out rather than a false one.
+- A login session owns its pending slot: after cancellation an old session cannot
+  persist credentials even if its callback arrives, and it cannot clear a newer
+  session's pending state.
+- OAuth token and userinfo bodies are read with a byte cap and a bounded
+  deadline, so a stalled body cannot hold the sign-in open.
 - Per-account single-flight refresh & generation guards: concurrent requests
   share one refresh promise per `accountId`; Google-rotated refresh tokens
   persist immediately; refresh runs 60s early. `accountGenerations` isolates
@@ -497,6 +523,14 @@ PluginLogger (same design as dsh-opencode-bridge): five levels
 in-memory ring fallback on disk failure, never throws. Redaction:
 configured secrets, Bearer values, `ya29.` access tokens, `1//` refresh
 tokens, `sk-/key-/token-/secret-` shapes; long strings truncated at 2000.
+`maxFiles: 1` keeps only the active file (rotation deletes it instead of leaving
+an unreadable `.1`), and BigInt or cyclic diagnostic data is logged as
+`[unserializable]` instead of throwing.
+
+`dumpRequestsTo` stays opt-in; when enabled the dump is capped at 8 MiB, written
+owner-only (0600), and stops appending with a single warning once the cap is
+reached. The file contains conversation text and tool arguments; delete it after
+debugging.
 
 Request diagnostics: failures at warn (model/wire/duration/code/status),
 successes at info (blocks/finish/token counts), debug adds catalog refresh,
@@ -511,7 +545,7 @@ Dual access: the `antigravity_gateway_log` tool and
 ## 10. Testing, releases, playbooks, and troubleshooting
 
 Offline verification (`npm run verify`: `typecheck:ts` + `typecheck:client` +
-`build` + 158 `node:test` cases) never calls Google:
+`build` + 161 `node:test` cases) never calls Google:
 - **Unit & protocol layers**: models/payload/schema/response/catalog-parser/transport/proxy/logger/atomic-writes/commands/prompt-compat.
 - **Architecture & contract guards**: [architecture.test.mjs](tests/architecture.test.mjs) enforces the four-layer unidirectional boundaries and cycle freedom; [client-contract.test.mjs](tests/client-contract.test.mjs) verifies `client.js` load safety, `#agw-styles` deduplication, and 100% alignment with `rpc-contracts.ts`.
 - **End-to-end integration (local fake server)**: text, parallel same-name tool calls, 401 refresh replay, 404 disabled-reason diagnosis, 429 / pre-flight / in-stream 429 auto-failover with concurrent CAS, 503 capacity backoff recovery, in-stream error/empty response, multi-turn thinking-signature replay, and plugin unload releasing the OAuth callback port & RPC routes.

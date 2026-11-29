@@ -22,17 +22,15 @@ import from the settings page.
 
 ## What it provides
 
-| Capability | DSH entry point |
+| Capability | Summary |
 |---|---|
-| Language models | `Antigravity Gateway` provider in the model selector (route `antigravity-gateway`), hiding models disabled on the account plan |
-| Claude Opus / Sonnet | 4.6 and 5.5 series per account catalog, low/medium/high thinking efforts |
-| Gemini 3.8 Flash / 4 Neon / Hydrogen / Carbon / Argon | Including XHigh (Neon/Hydrogen); plan-locked models show upstream reasons in Settings |
-| GPT-OSS 120B Medium | `gpt-oss-120b-medium` |
-| Account & quota check | Settings → Antigravity Gateway (multi-account switcher, visual quota progress bars & reset countdowns, diagnostic log), or `/agw status · accounts · switch · login · cancel · logout · import · models · refresh` |
-| Composer quota indicator | Shows a compact 5h quota chip (`5h | 87%`) to the left of the model name when an Antigravity Gateway model is selected; hover for full quota details |
-| Multi-account failover | Automatically switches to an eligible backup account on quota exhaustion (`429` or `0%` pre-flight) while keeping the selected model (`autoSwitchAccount: true`) |
-| Diagnostic log | `antigravity_gateway_log` tool (read/stat/level/clear); bounded, redacted, rotated |
-| Image input | Session image attachments sent as `inlineData` (configurable cap) |
+| Model integration | Exposes your account's live-available Claude, Gemini, and GPT models under `Antigravity Gateway` (route `antigravity-gateway`), hiding models disabled on the account plan |
+| Thinking effort control | Offers multi-level thinking efforts/budgets per account catalog; plan-locked models list upstream reasons in Settings |
+| Account & quota management | Manage multiple accounts, quota progress bars, and reset countdowns in **Settings → Antigravity Gateway**, or via `/agw status · accounts · switch · login · cancel · logout · import · models · refresh` |
+| Composer quota indicator | Shows a compact 5h quota label (`5h | 87%`) to the left of the model name when an owned model is selected; hover for full group quota details |
+| Multi-account failover | Optional backup-account failover on quota exhaustion while keeping the selected model (`autoSwitchAccount: false` by default; automatic rotation may risk account suspension/ban) |
+| Diagnostic log | `antigravity_gateway_log` tool (read/stat/level/clear) and Settings log panel; bounded, redacted, rotated |
+| Image input | Session image attachments sent as `inlineData` (configurable per-image cap) |
 
 Coexists with `dsh-antigravity-auth`: distinct provider routes, no conflicts.
 `/agw import` explicitly reuses its signed-in account (read-only; its store is
@@ -52,14 +50,27 @@ never modified).
 
 ### 2. Install
 
-From a GitHub Release tarball:
+**Option 1: Online install in DSH (recommended, published on npm)**
+
+Open **Plugins → Add plugin** in DSH and enter the package name `dsh-antigravity-gateway`, or run via CLI:
+
+```sh
+dsh plugin --profile desktop add dsh-antigravity-gateway
+```
+
+**Option 2: Install via DSH Agent**
+
+Ask the Agent directly in a DSH conversation (e.g., *"Install the `dsh-antigravity-gateway` plugin"*). The Agent will invoke the built-in `plugin_manager` tool and install it from npm after you confirm the action.
+
+**Option 3: From a GitHub Release tarball**
+
+Download the `.tgz` from GitHub Releases (or pick the local archive/directory in **Plugins → Add plugin**):
 
 ```sh
 dsh plugin --profile desktop add ./dsh-antigravity-gateway-0.2.0.tgz
 ```
 
-Or pick the local directory/archive under **Plugins → Add plugin** in DSH.
-From source:
+**Option 4: From source**
 
 ```sh
 git clone https://github.com/Vikrant-Aleph/dsh-antigravity-gateway.git
@@ -69,7 +80,7 @@ npm run build
 dsh plugin --profile desktop add .
 ```
 
-Restart the Host and refresh the client afterwards. The plugin row
+Restart the Host and refresh the client if prompted. The plugin row
 「Antigravity Gateway」 should appear in Plugins.
 
 ### 3. Sign in
@@ -127,7 +138,7 @@ The plugin row id is `dsh-antigravity-gateway`. Common fields (full schema in
     providers: [antigravity-gateway]   # route names; keep distinct from other plugins
     extraModels: []                   # pinned model ids always advertised
     promptCompatibility: true         # rewrite the harness sentences behind 429 refusals
-    autoSwitchAccount: true           # auto-switch account on quota exhaustion
+    autoSwitchAccount: false          # auto-switch on quota exhaustion (default false; rotation may risk account bans)
     imageInput: true                  # inlineData image input
     proxyUrl: ''                      # explicit HTTP proxy; empty reads HTTPS_PROXY etc.
     useSystemProxy: true              # fall back to the Windows system proxy when no env
@@ -168,7 +179,7 @@ dsh-antigravity-auth README apply as well.
 npm ci
 npm run typecheck   # covers both src/**/*.ts and client.js
 npm run build
-npm test            # builds then runs 158 offline tests; no Google calls
+npm test            # builds then runs all offline tests; no Google calls
 npm run verify      # typecheck + build + full offline suite
 ```
 

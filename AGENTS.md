@@ -7,7 +7,7 @@
 ## 1. 项目定位、运行环境与核心约束
 
 - **定位**：将 Google Antigravity（Cloud Code Assist）模型接入 DeepSeek Harness（DSH）的插件；包名 `dsh-antigravity-gateway`，插件行 ID `dsh-antigravity-gateway`（[cordis.patch.yml](cordis.patch.yml)）。
-- **运行环境**：Node.js `>=20.18.1`（CI 覆盖 Node 22/24 × Ubuntu/Windows），TypeScript ESM（`strict` + `noUncheckedIndexedAccess` + `noImplicitOverride`），内置 `node:test`。
+- **运行环境**：Node.js `>=20.18.1`（CI 覆盖 Node 20/22/24 × Ubuntu/Windows），TypeScript ESM（`strict` + `noUncheckedIndexedAccess` + `noImplicitOverride`），内置 `node:test`。
 - **核心硬约束**：
   - `dependencies` 仅保留 `undici`（零额外运行时依赖）；不做过度工程化。
   - [client.js](client.js) 保持零 bundler 交付形态与 `window.__ModuleLoader__.load` 契约，且 `apply()` 永不抛异常；由 [tsconfig.client.json](tsconfig.client.json) 与 [client-contract.test.mjs](tests/client-contract.test.mjs) 护卫。
@@ -51,6 +51,7 @@ node scripts/release-check.mjs --tag v0.2.0   # 校验包版本、CHANGELOG、RE
 
 ## 4. 常见变更落点指南
 
+- **任务文档**：进行中的专项任务记录在 [docs/tasks/INDEX.md](docs/tasks/INDEX.md)；实施前先读该任务页的有效规格/方案指针。
 - **新增/下线模型或调整档位/枚举**：修改 [src/protocol/models.ts](src/protocol/models.ts) + [tests/models.test.mjs](tests/models.test.mjs)。
 - **Antigravity 上游协议漂移**（UA、字段序、labels、Schema 关键词、SSE 结构）：修改 `src/protocol/` 与 `src/core/transport/` + 对应单测及 [TECHNICAL.md](TECHNICAL.md) / [TECHNICAL.us.md](TECHNICAL.us.md)。
 - **DSH 宿主 SDK / Cordis 接口升级**：修改 `src/dsh/` 与 [client.js](client.js) + [tests/client-contract.test.mjs](tests/client-contract.test.mjs)。
@@ -61,6 +62,8 @@ node scripts/release-check.mjs --tag v0.2.0   # 校验包版本、CHANGELOG、RE
 ## 5. 安全、质量与 Git 红线
 
 - **修改前先读代码**：严格先读目标文件与现有测试；不凭猜测重构。
+- **双后端凭据语义**：写先落文件镜像再写宿主服务，服务写失败要删除旧记录；删除必须核对服务记录确实消失后才能报成功。不要为了让测试变绿而恢复“忽略失败”的实现。
+- **传输生命周期**：`AgyTransport.close()` 之后不得再创建连接池；请求超时/取消/读帧错误的分类不要混用（空闲超时才是 `TIMEOUT`）。
 - **修 Bug 必补离线回归测试**：禁止在测试中发起真实 Google/外网调用。
 - **日志与文档脱敏**：严禁把真实 Token、Cookie、授权 URL、个人本地路径或未脱敏报文写入日志或仓库文档。
 - **安全边界**：账号与诊断日志 RPC 经 [src/dsh/rpc.ts](src/dsh/rpc.ts) 统一挂载 `127.0.0.1` loopback 守卫；文件写入统一使用 [fs-atomic.ts](src/shared/fs-atomic.ts)。

@@ -323,7 +323,7 @@ Claude 的 functionCall 只给第一个带签名（CLI 行为）。replayState �
 | catalogTtlMs | 30000 | 实时目录缓存 |
 | extraModels | [] | 强制展示的固定 id |
 | promptCompatibility | true | §4.4 |
-| autoSwitchAccount | true | 额度耗尽时自动切号并保留原所选模型 |
+| autoSwitchAccount | false | 额度耗尽时自动切号并保留原所选模型（默认关闭，开启可能触发封号风险） |
 | imageInput | true | 图片输入 |
 | maxImageBytes | 10MiB | 单图上限 |
 | proxyUrl | '' | 显式代理 |
@@ -353,9 +353,10 @@ React 来自宿主浏览器模块表，不重复安装。`apply` 内：locale �
 一个页面（id `antigravity-gateway`，order 31），三个 tab：
 
 - **账号**：顶部操作栏、当前激活账号焦点卡（头像/邮箱/项目/等级/令牌过期/
-  存储后端）与已登录账号列表（支持随时追加登录、切换当前账号与单独移除，并
-  显示 `autoSwitchAccount` 状态）；登录待决时每 2s 轮询 status，浏览器回调
-  完成后卡片自动翻转；待决期展示授权链接（手动打开兜底）。
+  存储后端）、**额度耗尽自动切换开关**（`auto-switch` RPC 即时生效并原子持久化至
+  凭据同目录 `preferences.json`，默认关闭并附带封号风险提示，未手动覆盖前跟随配置默认值）与已登录账号列表
+  （支持随时追加登录、切换当前账号与单独移除）；登录待决时每 2s 轮询 status，
+  浏览器回调完成后卡片自动翻转；待决期展示授权链接（手动打开兜底）。
 - **模型**：一键「重新检测」（`force: true`），显示探测来源（实时检测/缓存
   快照/未验证快照）、当前账号与等级、两大配额分组卡片（`5h` 与 `weekly` 加粗
   窗口标签、大号百分比、通栏进度条与重置倒计时），以及精简版可用模型与可折叠
@@ -365,9 +366,14 @@ React 来自宿主浏览器模块表，不重复安装。`apply` 内：locale �
 此外，通过独立受保护的 `ctx.inject(['slots', 'modelDirectories'], ...)` 软注入，
 向 `conversation.input.right`（`order: 10`，紧邻模型选择器左侧）注册紧凑型
 `ComposerQuotaBadge` 组件：
-- 仅在当前会话所选 `provider` 属于插件 `providers` 时渲染无框对齐文字（如
-  `5h | 87%`，无 5h 分组时回退 `quota | XX%`；每 60s 轮询并监听 `llm/models-updated`；
-  点击可强制刷新；全部账号登出或 `AUTH` 失败时立即清空旧状态为 `5h | --`）。
+- 仅在当前会话所选 `provider` 属于插件 `providers` 时渲染无框对齐文字（恒定显示
+  `5h | 87%`，严格只读取**所属模型家族**配额分组的 `5h` 窗口余量：既不被每周额度
+  拉低，也不借用其他家族的桶或全报告唯一的未标注桶，无匹配时显示 `5h | --`；每 60s
+  轮询并监听 `llm/models-updated`；点击可强制刷新；全部账号登出或 `AUTH` 失败时立即
+  清空旧状态为 `5h | --`）。
+- 共享额度状态按**账号代次**发布：切号、登出、导入或强制刷新都会推进代次，旧代次的
+  响应一律丢弃；响应里的 `activeAccount.id` 与当前活动账号不一致时也不会显示。因此
+  设置页与聊天框始终展示**当前账号**的数据。
 - 悬停或键盘聚焦时通过 `ReactDOM.createPortal(..., document.body)` 弹出完整
   配额浮层（按两大配额分组展示进度条与重置时间，支持 `Escape` 关闭）。
 
@@ -375,7 +381,7 @@ React 来自宿主浏览器模块表，不重复安装。`apply` 内：locale �
 web-boot 错误）；样式用宿主主题 token，组件卸载时移除。
 
 Host 侧 `AccountService` 是命令与 UI 的单一实现；RPC 路由
-`/api/antigravity-gateway-account/{status,login,cancel,logout,import,models,switch}`
+`/api/antigravity-gateway-account/{status,login,cancel,logout,import,models,switch,auto-switch}`
 沿用日志 RPC 的 envelope 协议。**环回守卫**（与 dsh-antigravity-auth 同策略）：
 WebServer 不存在（纯本地组合）或显式绑定 `127.0.0.1` 时启用；其他绑定下 RPC
 注册为惰性路由（一律返回 `loopback-required`，不触碰服务），命令同样失败关闭。
@@ -390,12 +396,16 @@ DSH 的命令/RPC 调用不携带调用方权威，无法豁免本地用户，�
 |---|---|---|
 | 未登录 | AUTH | 提示 /agw login 或 /agw import |
 | 401/403（未发射任何块） | AUTH | 强制刷新一次并重放；再失败则抛出 |
-| 429 / 预检耗尽 / 发射前流内 429 | RATE_LIMIT | 当 `autoSwitchAccount` 为 true 且未发射任何块时，标记当前账号冷却并通过 CAS 选择最佳备用账号保留原 `model` 与 `reasoningEffort` 重试；全账号耗尽后解析 Retry-After（秒/HTTP-date，上限 1h）抛出 `RATE_LIMIT` |
+| 429 / 预检耗尽 / 发射前流内 429 | RATE_LIMIT | 仅在决定切换时读取 `autoSwitchAccount`（流中途关闭即停止轮切），且未发射任何块时标记当前账号冷却并通过 CAS 选择最佳备用账号保留原 `model` 与 `reasoningEffort` 重试；CAS 被拒且活动账号未变则放弃切换，绝不覆盖并发的人工切号；全账号耗尽后解析 Retry-After（秒/HTTP-date，上限 1h）抛出 `RATE_LIMIT` |
 | 400 + 溢出措辞 | CONTEXT_WINDOW_EXCEEDED | 触发 DSH 压缩路径 |
 | 503 + 容量措辞 | SERVER | 未发射块时退避重试 ≤2 次（1.5s/3s，上限 8s） |
 | 404（计划不可用模型） | MODEL_UNSUPPORTED | 查询/刷新实时可用性并附带上游原因说明 |
 | 其他 4xx/5xx | HTTP_<n> / SERVER | 直接分类 |
 | 连接/TLS/超时 | TRANSPORT / TIMEOUT | 端点回退一次 |
+| 正文总时预算耗尽 | — | 保留已产出的块并正常结束，`finish.kind = max-tokens`；没有任何输出时仍按 TIMEOUT 报错 |
+| 读取错误正文期间取消 | ABORTED | 取消优先于上游错误分类（401/429 等不再覆盖取消结果） |
+| 流读取失败（非空闲超时） | TRANSPORT | 不再误报为 TIMEOUT |
+| SSE `[DONE]` | — | 视为流终态，停止读取后续数据 |
 | 流中 error 事件 | 按 status 映射 | 终止 finish(error) |
 | 空响应 | EMPTY_RESPONSE | 可重试码 |
 | 中止 | ABORTED | 终止 finish(aborted) |
@@ -417,7 +427,12 @@ INVALID_MODEL→UNKNOWN_MODEL、PROTOCOL_DRIFT→MALFORMED_RESPONSE、CANCELLED�
   不同）绝不合并覆盖；`oauth.ts` 同时从 Google `id_token` JWT 解析 `email` 作为
   `/userinfo` 偶发失败时的零网络兜底。
 - 凭据服务按操作惰性解析（激活顺序不影响）；服务存在但记录为空时回退读文件镜像
-  并迁移进服务。任何一次 Host 启动无论凭据服务是否就绪都能找到授权，重启不丢登录。
+  并迁移进服务，迁移只在服务记录仍为空时写入，不会覆盖并发新建的记录。
+  任何一次 Host 启动无论凭据服务是否就绪都能找到授权，重启不丢登录。
+- 双后端一致性：写盘先落地文件镜像，再写宿主服务；服务写失败时删除旧的服务记录，
+  让镜像成为权威（下次读取再迁回）；两边都无法收敛时抛 `TRANSPORT`，不谎报成功。
+  删除时同样核对服务记录是否真的消失，残留则抛错并恢复镜像，避免“已登出”误报。
+- 登录会话有归属：取消后旧会话即使收到回调也不能落盘，也不会清掉新会话的 pending 状态。
 - 按账号隔离单飞刷新与代数守卫：并发请求共享各自 `accountId` 的刷新 Promise；
   Google 轮换的 refresh token 立即落盘；提前 60s 刷新。`accountGenerations`
   按账号隔离，仅在该账号登出或重新登录时失效对应在途刷新，`switchAccount`
@@ -434,6 +449,11 @@ PluginLogger（与 dsh-opencode-bridge 同设计）：五级
 （debug/info/warn/error/off）、单文件上限 + 轮转（最旧先删）、磁盘失败
 时内存环回退、永不抛错。脱敏：配置密钥、Bearer、`ya29.` 访问令牌、
 `1//` 刷新令牌、`sk-/key-/token-/secret-` 形状；长字符串截断 2000。
+`maxFiles: 1` 只保留活动文件（轮转时直接删除旧文件，不再产生读不到的 `.1`）；
+BigInt 或循环引用的诊断数据记为 `[unserializable]` 而不是抛错。
+
+`dumpRequestsTo` 仍默认关闭；开启时单文件上限 8 MiB、写入强制 owner-only（0600），
+达到上限后停止写入并只记录一次警告。该文件含会话正文与工具参数，排障后应删除。
 
 请求诊断：失败 warn（模型/wire/耗时/码/状态），成功 info（块数/finish/
 token 数），debug 级另有目录刷新、刷新令牌、端点回退等明细。
@@ -445,7 +465,7 @@ RPC（read/stat/clear/level），同一 `LogService` 实现，经 `src/dsh/rpc.t
 
 ## 10. 测试、发布、演进剧本与排障
 
-离线验证（`npm run verify` 包含 `typecheck:ts` + `typecheck:client` + `build` + 158 项 `node:test`）不访问 Google：
+离线验证（`npm run verify` 包含 `typecheck:ts` + `typecheck:client` + `build` + 161 项 `node:test`）不访问 Google：
 - **单元与协议层**：模型路由/载荷/schema/响应/catalog 解析/传输/代理/日志/凭据耐久/原子写盘/命令/提示兼容；
 - **架构与契约守卫**：[architecture.test.mjs](tests/architecture.test.mjs) 校验四层单向依赖与无循环引用；[client-contract.test.mjs](tests/client-contract.test.mjs) 校验 `client.js` 加载安全、`#agw-styles` 去重与前后端 `rpc-contracts.ts` 100% 一致；
 - **端到端集成（本机假端点）**：文本/并行同名工具调用/401 刷新重放/404 禁用原因诊断/429 与预检及流内 429 自动切号（并发 CAS）/503 容量退避恢复/流内错误/空响应/多轮思考签名回放/卸载释放回调端口与 RPC 路由。

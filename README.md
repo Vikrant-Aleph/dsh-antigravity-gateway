@@ -18,17 +18,15 @@ Google Antigravity 的模型：Claude、Gemini、GPT-OSS。自带 Google OAuth �
 
 ## 功能
 
-| 能力 | 入口 |
+| 能力 | 简介 |
 |---|---|
-| 语言模型 | 模型选择器中的 `Antigravity Gateway` provider（路由名 `antigravity-gateway`），自动过滤当前账号计划不可用模型 |
-| Claude Opus / Sonnet | 4.6 与 5.5 系列，按账号目录提供，含 low/medium/high 思考档位 |
-| Gemini 3.8 Flash / 4 Neon / Hydrogen / Carbon / Argon | 含 XHigh（Neon/Hydrogen），不可用计划模型在设置页标明原因 |
-| GPT-OSS 120B Medium | `gpt-oss-120b-medium` |
-| 账号与额度检测 | 设置 → Antigravity Gateway（多账号管理/切换、账号与模型额度进度条及重置时间倒计时、诊断日志），或 `/agw status · accounts · switch · login · cancel · logout · import · models · refresh` |
-| 聊天框额度提示 | 选中本插件模型时，在聊天框模型名左侧显示简略 5h 额度（如 `5h | 87%`），悬停展示完整账号与各模型/分组额度 |
-| 多账号自动切换 | 某账号额度耗尽（`429` 或已知 0%）时自动切换至可用备用账号并保留原所选模型（`autoSwitchAccount: true`） |
-| 诊断日志 | `antigravity_gateway_log` 工具（read/stat/level/clear），有界、脱敏、轮转 |
-| 图片输入 | 会话图片附件以 `inlineData` 发送（可配置上限） |
+| 模型接入 | 通过模型选择器中的 `Antigravity Gateway`（路由名 `antigravity-gateway`）接入当前账号可用的 Claude、Gemini、GPT 系列模型，自动过滤当前账号计划不可用模型 |
+| 思考档位控制 | 按账号实时目录提供多级思考档位/预算选择，计划未解锁模型会在设置页标明上游限制原因 |
+| 账号与额度查看 | 在「设置 → Antigravity Gateway」管理多账号、查看配额进度条与重置倒计时，或使用 `/agw status · accounts · switch · login · cancel · logout · import · models · refresh` |
+| 聊天框额度提示 | 选中本插件模型时，在聊天框模型名左侧显示简略 5h 额度（如 `5h | 87%`），悬停展示完整分组配额详情 |
+| 多账号自动切换 | 某账号额度耗尽时可切换至可用备用账号并保留原所选模型（`autoSwitchAccount: false` 默认关闭；开启自动轮切可能存在封号风险） |
+| 诊断日志 | 通过 `antigravity_gateway_log` 工具（read/stat/level/clear）或设置页日志面板查看，有界、脱敏、轮转 |
+| 图片输入 | 会话图片附件以 `inlineData` 发送（可配置单图字节上限） |
 
 与 `dsh-antigravity-auth` **可共存**：provider 路由名不同，互不冲突；
 `/agw import` 还能显式复用它的已登录账号（只读，不改动它的存储）。
@@ -45,14 +43,27 @@ Google Antigravity 的模型：Claude、Gemini、GPT-OSS。自带 Google OAuth �
 
 ### 2. 安装
 
-从 GitHub Release 下载 tgz 后：
+**方式一：在 DSH 中直接在线安装（推荐，已发布至 npm）**
+
+在 DSH 界面的 **Plugins → Add plugin**（中文界面为 **插件 → 添加插件**）中直接输入包名 `dsh-antigravity-gateway` 安装；或通过命令行安装：
+
+```sh
+dsh plugin --profile desktop add dsh-antigravity-gateway
+```
+
+**方式二：在 DSH 中通过 Agent 安装**
+
+直接在 DSH 对话中告诉 Agent（例如：「请安装 `dsh-antigravity-gateway` 插件」），Agent 会调用内置的 `plugin_manager` 工具自动完成在线安装（按对话提示确认授权即可）。
+
+**方式三：从 GitHub Release 离线包安装**
+
+从 GitHub Release 下载 tgz 后（或在 **Plugins → Add plugin** 选择本地压缩包/目录）：
 
 ```sh
 dsh plugin --profile desktop add ./dsh-antigravity-gateway-0.2.0.tgz
 ```
 
-或在 DSH 的 **Plugins → Add plugin** 里选择本地目录/压缩包。
-也可以从源码安装：
+**方式四：从源码安装**
 
 ```sh
 git clone https://github.com/Vikrant-Aleph/dsh-antigravity-gateway.git
@@ -62,7 +73,7 @@ npm run build
 dsh plugin --profile desktop add .
 ```
 
-安装后重启 Host 并刷新页面。插件列表里应出现「Antigravity Gateway」。
+安装后按提示重启 Host 并刷新页面。插件列表里应出现「Antigravity Gateway」。
 
 ### 3. 登录
 
@@ -116,7 +127,7 @@ dsh plugin --profile desktop add .
     providers: [antigravity-gateway]   # 路由名，避免与其他插件冲突
     extraModels: []                   # 强制展示的固定模型 id
     promptCompatibility: true         # 改写触发 429 的 harness 身份句
-    autoSwitchAccount: true           # 额度耗尽时自动切换到备用账号并保留原模型
+    autoSwitchAccount: false          # 额度耗尽时自动切至备用账号（默认关闭，开启可能触发封号风险）
     imageInput: true                  # 图片附件 inlineData 输入
     proxyUrl: ''                      # 显式 HTTP 代理；空则读 HTTPS_PROXY 等
     useSystemProxy: true              # 无 env 时读 Windows 系统代理
@@ -152,7 +163,7 @@ GUI 启动的 Host 不会继承 shell 的代理环境变量，系统代理自动
 npm ci
 npm run typecheck   # 覆盖 src/**/*.ts 与 client.js
 npm run build
-npm test            # 先构建再运行 158 个离线测试，不访问 Google
+npm test            # 先构建再运行全部离线测试，不访问 Google
 npm run verify      # typecheck + build + 全部离线测试
 ```
 

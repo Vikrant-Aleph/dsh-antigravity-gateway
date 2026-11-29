@@ -8,6 +8,34 @@ Release notes on GitHub are extracted from the matching section below.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+### Added
+
+- Settings **Account** tab interactive **Auto-switch on quota exhaustion** toggle switch (`role="switch"`, backed by `/api/antigravity-gateway-account/auto-switch` RPC), defaulting to `false` with an inline risk warning that automatic account rotation may risk account bans, persisting the preference atomically to `preferences.json`, and updating `AntigravityGatewayAdapter` failover behavior immediately without restarting DSH.
+
+### Changed
+
+- Changed `autoSwitchAccount` default from `true` to `false` across `Config`, `AccountService`, `AntigravityGatewayAdapter`, and `AccountPanel` (with an inline suspension/ban risk warning).
+- Updated `README.md` / `README.us.md` feature summary table (removed concrete model names from the capability column and renamed the right column to Summary / 简介) and added npm online installation and DSH Agent `plugin_manager` installation instructions.
+- A whole attempt now honors `requestTimeoutMs` for the streaming body too: when the budget expires the answer keeps what was already delivered and finishes as `max-tokens`, while an attempt with no output still surfaces `TIMEOUT`.
+- Cancelling the request while its error body is being read now ends as `ABORTED` instead of being reclassified as the provider's 401/429 error.
+- The opt-in `dumpRequestsTo` diagnostic is capped at 8 MiB, written owner-only, and warns once at startup that it contains conversation content.
+- `models` discovery bounds the credential wait with the same budget as the probes, so a cold token refresh degrades to a cached report instead of overrunning the client timeout.
+
+### Fixed
+
+- The composer quota chip and settings quota view now always belong to the **current** account: a per-account epoch drops outdated responses (slow switch, logout, or overlapping forced refreshes), a response for a different active account is not shown, and switching or signing out clears the old account's numbers immediately. The Models tab no longer writes its own copy of the report.
+- The quota chip no longer borrows a `5h` bucket that belongs to another model family (or a lone unlabelled pool): it reads strictly the matching family's bucket and shows `5h | --` otherwise, matching the documented contract.
+- Sign-out and credential writes no longer report success when the host credential store and the file mirror disagree: a surviving host record restores the mirror and surfaces an unconfirmed sign-out, a failed host write drops the stale record so the mirror stays authoritative, and mirror migration only fills an empty slot. A login cancelled after its callback arrived can no longer persist credentials or clear a newer sign-in's pending state.
+- Failover honours the auto-switch preference at decision time (turning it off mid-stream stops rotation) and never overrides a concurrent manual switch when the CAS is rejected.
+- Auto-switch preference write failures are reported instead of silently ignored: disabling keeps the safe runtime value but reports that it was not persisted, and enabling is neither applied nor reported.
+- SSE reader failures are classified as `TRANSPORT` instead of a false idle timeout, `[DONE]` ends the stream, OAuth token/userinfo bodies are byte- and time-bounded, and an unloaded transport refuses new work instead of reopening its dispatcher pool.
+- `logMaxFiles: 1` keeps a single readable log file instead of writing an untracked rotated sibling, and unserializable diagnostic values no longer break logging.
+- `/agw` commands re-evaluate the loopback access policy on every invocation, matching the account RPC after a late WebServer mount.
+- Composer quota indicator (`selectCompactQuota` / `selectQuotaForModel`) now strictly reads the model pool's `5h` bucket without taking `Math.min` against lower per-model/weekly limits, and renders `5h | XX%` (or `5h | --`) consistently instead of substituting weekly or `quota | XX%` values.
+- Aligned `ModelCatalog` multi-endpoint probe budget (`DEFAULT_PROBE_TIMEOUT_MS = 6_000`, `DEFAULT_PROBE_TOTAL_BUDGET_MS = 14_000`) strictly below the Settings `ModelsPanel` RPC safety timeout (`MODELS_RPC_TIMEOUT_MS = 25_000`) so dual-endpoint stalls degrade cleanly to cached/snapshot reports instead of prematurely timing out on the client; added parallel live discovery (`probeAvailableModels`, `getAccountTier`, `probeQuotaSummary`), client state hydration (`sharedQuotaState.status` / `report`), `loadingModels` placeholder card, and transient error cache retention.
+
 ## [0.2.0] - 2026-11-26
 
 ### Fixed

@@ -56,11 +56,13 @@ if (archiveDir) {
     const required = [
       'package/package.json',
       'package/lib/index.js',
+      'package/lib/index.d.ts',
       'package/client.js',
       'package/cordis.patch.yml',
       'package/locale/en.json',
       'package/locale/zh.json',
       'package/icon.svg',
+      'package/docs/DETAIL.md',
       'package/README.md',
       'package/CHANGELOG.md',
       'package/LICENSE',
@@ -73,7 +75,8 @@ if (archiveDir) {
       listing.includes('package/.npm-cache/') ||
       listing.includes('package/node_modules/') ||
       listing.includes('package/docs/refactoring/') ||
-      listing.includes('package/docs/features/')
+      listing.includes('package/docs/features/') ||
+      listing.includes('package/docs/tasks/')
     ) {
       failures.push('archive contains development-only directories')
     }
