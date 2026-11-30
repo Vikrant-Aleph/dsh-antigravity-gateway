@@ -8,6 +8,8 @@ Release notes on GitHub are extracted from the matching section below.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
 ### Added
 
 - Client impersonation layer for private endpoint calls: the exact CLI header set and order (`Host`, `User-Agent`, `Content-Length`, `Authorization`, `Content-Type`, `Accept-Encoding: gzip`), HTTP/1.1 with fixed-length bodies, and no browser-shaped defaults. The optional `wreq-js` dependency (`tlsFingerprint`, default on, automatic Node fallback when missing or unusable) delegates the TLS ClientHello to Rust + BoringSSL with the captured Go profile; measured `JA4_a`/`JA4_b` match the official capture while `JA3`/`JA4_c` still differ, as documented in TECHNICAL §2.4.

@@ -68,7 +68,7 @@ Ask the Agent directly in a DSH conversation (e.g., *"Install the `dsh-antigravi
 Download the `.tgz` from GitHub Releases (or pick the local archive/directory in **Plugins → Add plugin**):
 
 ```sh
-dsh plugin --profile desktop add ./dsh-antigravity-gateway-0.2.0.tgz
+dsh plugin --profile desktop add ./dsh-antigravity-gateway-0.3.0.tgz
 ```
 
 **Option 4: From source**

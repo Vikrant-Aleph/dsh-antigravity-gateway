@@ -61,7 +61,7 @@ dsh plugin --profile desktop add dsh-antigravity-gateway
 从 GitHub Release 下载 tgz 后（或在 **Plugins → Add plugin** 选择本地压缩包/目录）：
 
 ```sh
-dsh plugin --profile desktop add ./dsh-antigravity-gateway-0.2.0.tgz
+dsh plugin --profile desktop add ./dsh-antigravity-gateway-0.3.0.tgz
 ```
 
 **方式四：从源码安装**
