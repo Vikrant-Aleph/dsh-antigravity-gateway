@@ -1,5 +1,15 @@
 # dsh-antigravity-gateway
 
+<p align="center">
+  <a href="https://www.npmjs.com/package/dsh-antigravity-gateway"><img src="https://img.shields.io/npm/v/dsh-antigravity-gateway?logo=npm" alt="npm version"></a>
+  <a href="https://dshfind.com/en/plugins/Vikrant-Aleph/dsh-antigravity-gateway?ref=badge"><img src="https://dshfind.com/api/badge/Vikrant-Aleph/dsh-antigravity-gateway?lang=en" alt="DSH Find"></a>
+  <a href="https://www.npmjs.com/package/dsh-antigravity-gateway"><img src="https://img.shields.io/npm/dt/dsh-antigravity-gateway?logo=npm&amp;label=Downloads" alt="Total npm downloads"></a>
+  <a href="https://github.com/Vikrant-Aleph/dsh-antigravity-gateway/stargazers"><img src="https://img.shields.io/github/stars/Vikrant-Aleph/dsh-antigravity-gateway?logo=github" alt="GitHub stars"></a>
+  <a href="https://github.com/Vikrant-Aleph/dsh-antigravity-gateway/commits/main"><img src="https://img.shields.io/github/last-commit/Vikrant-Aleph/dsh-antigravity-gateway" alt="Last commit"></a>
+  <a href="https://github.com/Vikrant-Aleph/dsh-antigravity-gateway/blob/main/LICENSE"><img src="https://img.shields.io/github/license/Vikrant-Aleph/dsh-antigravity-gateway" alt="License"></a>
+  <a href="https://www.npmjs.com/package/dsh-antigravity-gateway"><img src="https://img.shields.io/node/v/dsh-antigravity-gateway?logo=node.js" alt="Node.js requirement"></a>
+</p>
+
 [中文](README.md) | English
 
 Use Google Antigravity models — Claude, Gemini, GPT-OSS — in

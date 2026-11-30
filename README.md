@@ -1,5 +1,15 @@
 # dsh-antigravity-gateway
 
+<p align="center">
+  <a href="https://www.npmjs.com/package/dsh-antigravity-gateway"><img src="https://img.shields.io/npm/v/dsh-antigravity-gateway?logo=npm" alt="npm 版本"></a>
+  <a href="https://dshfind.com/zh/plugins/Vikrant-Aleph/dsh-antigravity-gateway?ref=badge"><img src="https://dshfind.com/api/badge/Vikrant-Aleph/dsh-antigravity-gateway?lang=zh" alt="DSH Find"></a>
+  <a href="https://www.npmjs.com/package/dsh-antigravity-gateway"><img src="https://img.shields.io/npm/dt/dsh-antigravity-gateway?logo=npm&amp;label=Downloads" alt="npm 总下载量"></a>
+  <a href="https://github.com/Vikrant-Aleph/dsh-antigravity-gateway/stargazers"><img src="https://img.shields.io/github/stars/Vikrant-Aleph/dsh-antigravity-gateway?logo=github" alt="GitHub 星标"></a>
+  <a href="https://github.com/Vikrant-Aleph/dsh-antigravity-gateway/commits/main"><img src="https://img.shields.io/github/last-commit/Vikrant-Aleph/dsh-antigravity-gateway" alt="最近提交"></a>
+  <a href="https://github.com/Vikrant-Aleph/dsh-antigravity-gateway/blob/main/LICENSE"><img src="https://img.shields.io/github/license/Vikrant-Aleph/dsh-antigravity-gateway" alt="许可证"></a>
+  <a href="https://www.npmjs.com/package/dsh-antigravity-gateway"><img src="https://img.shields.io/node/v/dsh-antigravity-gateway?logo=node.js" alt="Node.js 版本要求"></a>
+</p>
+
 中文 | [English](README.us.md)
 
 在 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 里使用
