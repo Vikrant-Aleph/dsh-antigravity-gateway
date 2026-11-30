@@ -27,11 +27,11 @@ import from the settings page.
 | Model integration | Exposes your account's live-available Claude, Gemini, and GPT models under `Antigravity Gateway` (route `antigravity-gateway`), hiding models disabled on the account plan |
 | Thinking effort control | Offers multi-level thinking efforts/budgets per account catalog; plan-locked models list upstream reasons in Settings |
 | Account & quota management | Manage multiple accounts, quota progress bars, and reset countdowns in **Settings → Antigravity Gateway**, or via `/agw status · accounts · switch · login · cancel · logout · import · models · refresh` |
-| Composer quota indicator | Shows a compact 5h quota label (`5h | 87%`) to the left of the model name when an owned model is selected; hover for full group quota details |
+| Composer quota indicator | When you select a model from this plugin, its 5h quota appears to the left of the model name (e.g. `5h \| 87%`). Hover for the full quota breakdown. |
 | Multi-account failover | Optional backup-account failover on quota exhaustion while keeping the selected model (`autoSwitchAccount: false` by default; automatic rotation may risk account suspension/ban) |
 | Diagnostic log | `antigravity_gateway_log` tool (read/stat/level/clear) and Settings log panel; bounded, redacted, rotated |
 | Image input | Session image attachments sent as `inlineData` (configurable per-image cap) |
-| Client impersonation | Private calls send the CLI's captured header set and order (`Host` → `Accept-Encoding`, no browser defaults, HTTP/1.1, fixed-length bodies); optional `wreq-js` aligns the TLS handshake with the official Go client shape |
+| Client impersonation | Private requests use `wreq-js` by default and fall back to Node TLS if it can't load or initialize. Set `tlsFingerprint: false` to switch manually. |
 
 Coexists with `dsh-antigravity-auth`: distinct provider routes, no conflicts.
 `/agw import` explicitly reuses its signed-in account (read-only; its store is
@@ -143,7 +143,7 @@ The plugin row id is `dsh-antigravity-gateway`. Common fields (full schema in
     imageInput: true                  # inlineData image input
     proxyUrl: ''                      # explicit HTTP proxy; empty reads HTTPS_PROXY etc.
     useSystemProxy: true              # fall back to the Windows system proxy when no env
-    tlsFingerprint: true              # optional wreq-js TLS fingerprint (falls back when missing)
+    tlsFingerprint: true              # on by default; set to false to use Node TLS
     logLevel: info                    # debug|info|warn|error|off
     oauthPort: 51121
 ```
@@ -178,14 +178,14 @@ bypassing any detection:
   set is unchanged (TECHNICAL §2.1).
 - **HTTP shape**: HTTP/1.1, fixed-length bodies, uncompressed request bodies,
   gzip-decoded responses.
-- **TLS fingerprint (optional)**: with the optional
-  [`wreq-js`](https://github.com/sqdshguy/wreq-js) dependency (Rust +
-  BoringSSL; npm/pnpm install optionalDependencies by default, and the plugin
-  falls back to Node TLS when the host skips them or the native binding is
-  unusable) the private ClientHello follows the captured Go client
-  parameters: ALPN `http/1.1` only, the same 13 cipher suites, the captured
-  extension order, GREASE and session tickets disabled. Measured locally, the
-  JA4 prefix `t13d1312h1_f57a46bbacb6` matches the official capture.
+- **TLS fingerprinting (on by default)**: `tlsFingerprint` defaults to `true`.
+  [`wreq-js`](https://github.com/sqdshguy/wreq-js) is an optional **dependency**:
+  npm and pnpm try to install it by default, but the plugin can be installed
+  without it. If the dependency is missing, the native binding fails to load,
+  or the TLS transport can't initialize, the plugin logs the fallback once
+  and automatically uses Node TLS. A connection error after initialization
+  doesn't trigger this fallback; set `tlsFingerprint: false` in the plugin
+  configuration to switch to Node TLS manually.
 - **Known differences** (recorded, not a byte-for-byte replay): BoringSSL
   lists the TLS 1.3 suites first (Go lists them last),
   `signature_algorithms_cert` cannot be emitted, `psk_key_exchange_modes` is
@@ -194,10 +194,7 @@ bypassing any detection:
   official capture**; the full comparison and measurement method are in
   [TECHNICAL.us.md](TECHNICAL.us.md) §2.4.
 
-Set `tlsFingerprint: false` to disable the TLS layer. Impersonation does not
-change account risk: third-party sign-in itself may still be limited or
-banned. When `wreq-js` (or its native binding) is unavailable the plugin logs
-once and falls back to the Node TLS stack.
+Third-party sign-in still carries a risk of account restrictions or bans.
 
 ## Diagnostic log
 
@@ -261,10 +258,8 @@ runs a Node 20/22/24 × Ubuntu/Windows matrix on every push/PR.
   (same policy as dsh-antigravity-auth).
 - Text output only. Image generation, search grounding, and video
   understanding stay with other plugins (e.g. dsh-antigravity-auth).
-- TLS is still Node's OpenSSL stack by default; with the optional `wreq-js`
-  module the private-call ClientHello follows the official Go client
-  parameters, but JA3/JA4_c still differ from the capture (`JA4_a`/`JA4_b`
-  match, see TECHNICAL §2.4). The User-Agent pins the CLI 1.5.19 consumer
+- The `wreq-js` JA3 and JA4_c still differ from the official client's fingerprints
+  (see [Technical design §2.4](TECHNICAL.us.md)). The User-Agent pins the CLI 1.5.19 consumer
   capture (`cl=1031513713`); 1.5.20 is released but its updater manifest
   carries no build number, so it is not followed, and the catalog impact of
   the UA version on this account is unverified.

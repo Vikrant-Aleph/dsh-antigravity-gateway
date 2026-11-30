@@ -18,16 +18,18 @@ Google Antigravity 的模型：Claude、Gemini、GPT-OSS。自带 Google OAuth �
 
 ## 功能
 
+<!-- 第一列的 &#8288; 是零宽不换行符，避免 GitHub 把中文标题拆成多行。 -->
+
 | 能力 | 简介 |
 |---|---|
-| 模型接入 | 通过模型选择器中的 `Antigravity Gateway`（路由名 `antigravity-gateway`）接入当前账号可用的 Claude、Gemini、GPT 系列模型，自动过滤当前账号计划不可用模型 |
-| 思考档位控制 | 按账号实时目录提供多级思考档位/预算选择，计划未解锁模型会在设置页标明上游限制原因 |
-| 账号与额度查看 | 在「设置 → Antigravity Gateway」管理多账号、查看配额进度条与重置倒计时，或使用 `/agw status · accounts · switch · login · cancel · logout · import · models · refresh` |
-| 聊天框额度提示 | 选中本插件模型时，在聊天框模型名左侧显示简略 5h 额度（如 `5h | 87%`），悬停展示完整分组配额详情 |
-| 多账号自动切换 | 某账号额度耗尽时可切换至可用备用账号并保留原所选模型（`autoSwitchAccount: false` 默认关闭；开启自动轮切可能存在封号风险） |
-| 诊断日志 | 通过 `antigravity_gateway_log` 工具（read/stat/level/clear）或设置页日志面板查看，有界、脱敏、轮转 |
-| 图片输入 | 会话图片附件以 `inlineData` 发送（可配置单图字节上限） |
-| 客户端伪装 | 私有请求按 CLI 抓包发送固定的头集合与顺序（`Host`→`Accept-Encoding`、无浏览器缺省头、HTTP/1.1、定长正文）；可选 `wreq-js` 把握手指纹对齐到官方 Go 客户端形状 |
+| 模&#8288;型&#8288;接&#8288;入 | 通过模型选择器中的 `Antigravity Gateway`（路由名 `antigravity-gateway`）接入当前账号可用的 Claude、Gemini、GPT 系列模型，自动过滤当前账号计划不可用模型 |
+| 思&#8288;考&#8288;档&#8288;位&#8288;控&#8288;制 | 按账号实时目录提供多级思考档位/预算选择，计划未解锁模型会在设置页标明上游限制原因 |
+| 账&#8288;号&#8288;与&#8288;额&#8288;度&#8288;查&#8288;看 | 在「设置 → Antigravity Gateway」管理多账号、查看配额进度条与重置倒计时，或使用 `/agw status · accounts · switch · login · cancel · logout · import · models · refresh` |
+| 聊&#8288;天&#8288;框&#8288;额&#8288;度&#8288;提&#8288;示 | 选中本插件模型时，模型名左侧显示简略 5h 额度（如 `5h \| 87%`），悬停查看完整分组配额 |
+| 多&#8288;账&#8288;号&#8288;自&#8288;动&#8288;切&#8288;换 | 某账号额度耗尽时可切换至可用备用账号并保留原所选模型（`autoSwitchAccount: false` 默认关闭；开启自动轮切可能存在封号风险） |
+| 诊&#8288;断&#8288;日&#8288;志 | 通过 `antigravity_gateway_log` 工具（read/stat/level/clear）或设置页日志面板查看，有界、脱敏、轮转 |
+| 图&#8288;片&#8288;输&#8288;入 | 会话图片附件以 `inlineData` 发送（可配置单图字节上限） |
+| 客&#8288;户&#8288;端&#8288;伪&#8288;装 | 私有请求默认使用 `wreq-js`；无法加载或初始化时自动回退到 Node TLS，也可设 `tlsFingerprint: false` 手动关闭 |
 
 与 `dsh-antigravity-auth` **可共存**：provider 路由名不同，互不冲突；
 `/agw import` 还能显式复用它的已登录账号（只读，不改动它的存储）。
@@ -132,7 +134,7 @@ dsh plugin --profile desktop add .
     imageInput: true                  # 图片附件 inlineData 输入
     proxyUrl: ''                      # 显式 HTTP 代理；空则读 HTTPS_PROXY 等
     useSystemProxy: true              # 无 env 时读 Windows 系统代理
-    tlsFingerprint: true              # 可选 wreq-js TLS 指纹（缺失自动回退）
+    tlsFingerprint: true              # 默认开启；设为 false 则使用 Node TLS
     logLevel: info                    # debug|info|warn|error|off
     oauthPort: 51121
 ```
@@ -161,21 +163,18 @@ GUI 启动的 Host 不会继承 shell 的代理环境变量，系统代理自动
   不完全一致且会多一个 `Connection`；应用层的头集合不变（详见 TECHNICAL §2.1）。
 - **HTTP 形态**：HTTP/1.1、`Content-Length` 定长正文、请求体不压缩、
   响应按 gzip 解码。
-- **TLS 指纹（可选）**：安装可选依赖 [`wreq-js`](https://github.com/sqdshguy/wreq-js)
-  （Rust + BoringSSL；npm/pnpm 默认会装 optionalDependencies，宿主跳过可选依赖
-  或原生绑定不可用时自动回退 Node TLS）后，私有请求的 ClientHello 按官方 Go
-  客户端的抓包参数生成：ALPN 只提供 `http/1.1`、13 个 cipher 套件、固定扩展
-  顺序、关闭 GREASE 与 session ticket。本机实测 JA4 前缀
-  `t13d1312h1_f57a46bbacb6` 与官方抓包一致。
+- **TLS 指纹（默认开启）**：`tlsFingerprint` 默认为 `true`，无需手动开启。
+  [`wreq-js`](https://github.com/sqdshguy/wreq-js) 是可选**依赖**：npm/pnpm 默认会尝试安装，
+  但安装失败不影响插件安装。如果依赖未安装、原生绑定无法加载，或 TLS 传输无法初始化，
+  插件会记录一次回退日志并自动改用 Node TLS。若 `wreq-js` 已初始化，但请求时遇到连接等问题，
+  不会因此自动切换到 Node TLS；可在插件配置中设 `tlsFingerprint: false` 手动切换。
 - **已知差异**（如实记录，不宣称逐字节复刻）：BoringSSL 把 TLS 1.3 套件排在
   cipher 列表最前（Go 放在最后）、`signature_algorithms_cert` 扩展无法模拟、
   `psk_key_exchange_modes` 总会多出、两个 hybrid 曲线组与 PSS-PSS 签名算法
   不受支持，因此 **JA3 与 JA4_c 与官方不同**。完整对照与测量方法见
   [TECHNICAL.md](TECHNICAL.md) §2.4。
 
-`tlsFingerprint: false` 可关闭 TLS 层。伪装不改变账号风险：第三方登录本身
-仍可能被限制或封禁；`wreq-js` 缺失或原生绑定不可用时只记录一次日志并回退
-Node TLS，不会阻断请求。
+此功能不改变第三方登录的账号风险，账号仍可能被限制或封禁。
 
 ## 诊断日志
 
@@ -230,10 +229,8 @@ CI（`ci.yml`）在每次 push/PR 时跑 Node 20/22/24 × Ubuntu/Windows 矩阵�
   其他绑定下账号操作按安全策略关闭（与 dsh-antigravity-auth 一致）。
 - 只做文本输出；图片生成、搜索 grounding、视频理解不在本插件范围
   （可继续用 dsh-antigravity-auth 的对应能力）。
-- TLS 默认仍是 Node/OpenSSL 栈；装上可选 `wreq-js` 后私有请求的
-  ClientHello 按官方 Go 客户端参数生成，但 JA3/JA4_c 仍与官方抓包不同
-  （`JA4_a`/`JA4_b` 一致，见 TECHNICAL §2.4）。User-Agent 固定为 CLI 1.5.19 的
-  consumer 抓包值（`cl=1031513713`）；官方已发布 1.5.20，但其 updater
+- `wreq-js` 的 JA3 和 JA4_c 仍与官方客户端不同，详见[技术设计 §2.4](TECHNICAL.md)。
+  User-Agent 固定为 CLI 1.5.19 的 consumer 抓包值（`cl=1031513713`）；官方已发布 1.5.20，但其 updater
   manifest 不含构建号，故未跟进；UA 版本对本账号目录的影响也未实测。
 - 模型可用性与限额以账号后端为准；固定快照中的限额为社区抓包观测值，
   非官方公布值。
